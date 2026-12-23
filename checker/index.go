@@ -1,0 +1,248 @@
+package checker
+
+import (
+	"go/ast"
+	"go/token"
+	"go/types"
+
+	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/ssa"
+	"golang.org/x/tools/go/ssa/ssautil"
+)
+
+// FuncInfo stores the indexed permission metadata for a single function, method, or closure.
+type FuncInfo struct {
+	ID               string
+	Name             string
+	PkgPath          string
+	ModulePath       string
+	File             string
+	Fset             *token.FileSet
+	Files            []*ast.File
+	InsertPos        token.Position
+	Allows           []PermCall
+	AllowLibs        map[string]bool
+	HasUses          bool
+	UnresolvedAllows []token.Pos
+	Calls            []string
+	SSA              *ssa.Function
+}
+
+// Index holds the in-memory permission graph and per-function metadata so packages can be incrementally updated and re-checked.
+type Index struct {
+	prog         *ssa.Program
+	perms        *PermGraph
+	funcs        map[string]*FuncInfo
+	byPkg        map[string][]string
+	callers      map[string]map[string]struct{}
+	concreteTypes map[string][]types.Type
+}
+
+// NewIndex creates an empty Index.
+func NewIndex() *Index {
+	return &Index{
+		perms:         &PermGraph{parents: make(map[string][]string)},
+		funcs:         make(map[string]*FuncInfo),
+		byPkg:         make(map[string][]string),
+		callers:       make(map[string]map[string]struct{}),
+		concreteTypes: make(map[string][]types.Type),
+	}
+}
+
+// UpdatePackages builds SSA for the given packages and updates their functions, methods, closures, and permissions in the index.
+func (idx *Index) UpdatePackages(pkgs []*packages.Package) {
+	if len(pkgs) == 0 {
+		return
+	}
+
+	fset := pkgs[0].Fset
+	prog, ssaPkgs := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics)
+	prog.Build()
+	idx.prog = prog
+
+	extracted := ExtractPerms(ssaPkgs)
+	for perm, parents := range extracted.parents {
+		idx.perms.parents[perm] = parents
+	}
+
+	pkgByPath := make(map[string]*packages.Package, len(pkgs))
+	for _, p := range pkgs {
+		if p != nil {
+			pkgByPath[p.PkgPath] = p
+		}
+	}
+
+	targetPkgs := make(map[*ssa.Package]*packages.Package, len(ssaPkgs))
+	for _, ssaPkg := range ssaPkgs {
+		if ssaPkg == nil || ssaPkg.Pkg == nil {
+			continue
+		}
+		pkgPath := ssaPkg.Pkg.Path()
+		targetPkgs[ssaPkg] = pkgByPath[pkgPath]
+		idx.removePackage(pkgPath)
+		idx.indexConcreteTypes(pkgPath, ssaPkg)
+	}
+
+	for fn := range ssautil.AllFunctions(prog) {
+		if fn.Pkg == nil {
+			continue
+		}
+		origPkg, ok := targetPkgs[fn.Pkg]
+		if !ok {
+			continue
+		}
+		idx.indexFunction(fn.Pkg.Pkg.Path(), origPkg, fset, fn)
+	}
+}
+
+func (idx *Index) indexFunction(pkgPath string, origPkg *packages.Package, fset *token.FileSet, fn *ssa.Function) {
+	id := funcID(fn)
+	file := ""
+	if fset != nil && fn.Pos().IsValid() {
+		file = fset.Position(fn.Pos()).Filename
+	}
+
+	var files []*ast.File
+	modulePath := ""
+	if origPkg != nil {
+		files = origPkg.Syntax
+		if origPkg.Module != nil {
+			modulePath = origPkg.Module.Path
+		}
+	}
+
+	insertPos := findFuncInsertPos(fset, fn)
+	allows, allowLibs, hasUses, unresolved := extractFuncDecls(fn)
+	callees := extractDirectCallees(fn)
+	info := &FuncInfo{
+		ID:               id,
+		Name:             fn.Name(),
+		PkgPath:          pkgPath,
+		ModulePath:       modulePath,
+		File:             file,
+		Fset:             fset,
+		Files:            files,
+		InsertPos:        insertPos,
+		Allows:           allows,
+		AllowLibs:        allowLibs,
+		HasUses:          hasUses,
+		UnresolvedAllows: unresolved,
+		Calls:            callees,
+		SSA:              fn,
+	}
+
+	idx.funcs[id] = info
+	idx.byPkg[pkgPath] = append(idx.byPkg[pkgPath], id)
+
+	for _, calleeID := range callees {
+		if idx.callers[calleeID] == nil {
+			idx.callers[calleeID] = make(map[string]struct{})
+		}
+		idx.callers[calleeID][id] = struct{}{}
+	}
+}
+
+// findFuncInsertPos returns the position right after the opening '{' of fn's body so quick-fixes can insert a new pgo.Allow(...) line at the start of the function.
+func findFuncInsertPos(fset *token.FileSet, fn *ssa.Function) token.Position {
+	if fset == nil || fn.Syntax() == nil {
+		return token.Position{}
+	}
+	var body *ast.BlockStmt
+	switch s := fn.Syntax().(type) {
+	case *ast.FuncDecl:
+		body = s.Body
+	case *ast.FuncLit:
+		body = s.Body
+	}
+	if body == nil {
+		return token.Position{}
+	}
+	pos := fset.Position(body.Lbrace)
+	pos.Line++
+	pos.Column = 1
+	return pos
+}
+
+func (idx *Index) removePackage(pkgPath string) {
+	oldIDs, ok := idx.byPkg[pkgPath]
+	if !ok {
+		return
+	}
+	for _, id := range oldIDs {
+		if oldInfo, exists := idx.funcs[id]; exists {
+			for _, calleeID := range oldInfo.Calls {
+				delete(idx.callers[calleeID], id)
+			}
+		}
+		delete(idx.funcs, id)
+	}
+	delete(idx.byPkg, pkgPath)
+	delete(idx.concreteTypes, pkgPath)
+}
+
+func (idx *Index) indexConcreteTypes(pkgPath string, ssaPkg *ssa.Package) {
+	var list []types.Type
+	for _, mem := range ssaPkg.Members {
+		tp, ok := mem.(*ssa.Type)
+		if !ok {
+			continue
+		}
+		if _, isIface := tp.Type().Underlying().(*types.Interface); isIface {
+			continue
+		}
+		list = append(list, tp.Type(), types.NewPointer(tp.Type()))
+	}
+	idx.concreteTypes[pkgPath] = list
+}
+
+// resolveInterfaceTargets returns the concrete *ssa.Function method implementations for an interface invoke call. If concreteType is known, only that implementation is returned; otherwise all indexed concrete types implementing the interface are returned.
+func (idx *Index) resolveInterfaceTargets(call *ssa.Call, concreteType types.Type) []*ssa.Function {
+	if idx.prog == nil || !call.Call.IsInvoke() {
+		return nil
+	}
+	method := call.Call.Method
+	if method == nil {
+		return nil
+	}
+
+	if concreteType != nil {
+		if fn := idx.prog.LookupMethod(concreteType, method.Pkg(), method.Name()); fn != nil {
+			return []*ssa.Function{fn}
+		}
+	}
+
+	iface, ok := call.Call.Value.Type().Underlying().(*types.Interface)
+	if !ok {
+		return nil
+	}
+
+	seen := make(map[string]bool)
+	var targets []*ssa.Function
+	for _, typeList := range idx.concreteTypes {
+		for _, t := range typeList {
+			if !types.Implements(t, iface) {
+				continue
+			}
+			fn := idx.prog.LookupMethod(t, method.Pkg(), method.Name())
+			if fn == nil {
+				continue
+			}
+			id := funcID(fn)
+			if !seen[id] {
+				seen[id] = true
+				targets = append(targets, fn)
+			}
+		}
+	}
+	return targets
+}
+
+// Perms returns the index's permission graph.
+func (idx *Index) Perms() *PermGraph {
+	return idx.perms
+}
+
+// Funcs returns all indexed functions.
+func (idx *Index) Funcs() map[string]*FuncInfo {
+	return idx.funcs
+}

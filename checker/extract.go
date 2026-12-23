@@ -1,0 +1,175 @@
+package checker
+
+import (
+	"fmt"
+	"go/constant"
+	"go/token"
+	"strings"
+
+	"golang.org/x/tools/go/ssa"
+)
+
+// PermParam represents a single non-permission parameter passed to pgo.Allow, pgo.Uses, pgo.Enter, or pgo.Exit.
+type PermParam struct {
+	Val   ssa.Value
+	Const constant.Value
+}
+
+// PermCall represents a single permission requirement or grant extracted from a pgo.Allow, pgo.Uses, pgo.Enter, or pgo.Exit call.
+type PermCall struct {
+	PermID   string
+	PermName string
+	Params   []PermParam
+	Pos      token.Pos
+}
+
+// Format renders a human-readable summary of the permission call (e.g. "PermGet(user2)" or "PermGet").
+func (p PermCall) Format() string {
+	if len(p.Params) == 0 {
+		return p.PermName
+	}
+	parts := make([]string, len(p.Params))
+	for i, param := range p.Params {
+		if param.Const != nil {
+			parts[i] = param.Const.ExactString()
+		} else if param.Val != nil && param.Val.Name() != "" {
+			parts[i] = param.Val.Name()
+		} else {
+			parts[i] = "_"
+		}
+	}
+	return fmt.Sprintf("%s(%s)", p.PermName, strings.Join(parts, ", "))
+}
+
+// parsePermCalls extracts one or more PermCalls from a call to pgo.<kind> ("Allow", "Uses", "Enter", or "Exit"). Arguments of type pgo.perm become permissions; all other arguments become shared Params.
+func parsePermCalls(call *ssa.Call, kind string) ([]PermCall, bool, bool) {
+	if !isPgoCall(call, kind) {
+		return nil, false, false
+	}
+	if len(call.Call.Args) == 0 {
+		return nil, true, false
+	}
+
+	rawArgs, ok := unpackVariadicArgs(call.Call.Args[0])
+	if !ok || len(rawArgs) == 0 {
+		return nil, true, false
+	}
+
+	var perms []*ssa.Global
+	var params []PermParam
+	for _, raw := range rawArgs {
+		v := unwrapInterface(raw)
+		if isPermType(v.Type()) {
+			g := unwrapPermGlobal(v)
+			if g == nil {
+				return nil, true, false
+			}
+			perms = append(perms, g)
+			continue
+		}
+		var cv constant.Value
+		if c, ok := v.(*ssa.Const); ok && c.Value != nil {
+			cv = c.Value
+		}
+		params = append(params, PermParam{Val: v, Const: cv})
+	}
+
+	if len(perms) == 0 {
+		return nil, true, false
+	}
+
+	calls := make([]PermCall, len(perms))
+	for i, g := range perms {
+		calls[i] = PermCall{
+			PermID:   permID(g),
+			PermName: g.Name(),
+			Params:   params,
+			Pos:      call.Pos(),
+		}
+	}
+	return calls, true, true
+}
+
+// parseAllowLib extracts the library path string from a pgo.AllowLib("...") call.
+func parseAllowLib(call *ssa.Call) (string, bool, bool) {
+	if !isPgoCall(call, "AllowLib") {
+		return "", false, false
+	}
+	if len(call.Call.Args) != 1 {
+		return "", true, false
+	}
+	c, ok := call.Call.Args[0].(*ssa.Const)
+	if !ok || c.Value == nil || c.Value.Kind() != constant.String {
+		return "", true, false
+	}
+	return constant.StringVal(c.Value), true, true
+}
+
+// extractFuncDecls collects all pgo.Allow, pgo.AllowLib, and top-level pgo.Uses declarations in fn.
+func extractFuncDecls(fn *ssa.Function) (allows []PermCall, allowLibs map[string]bool, hasUses bool, unresolved []token.Pos) {
+	allowLibs = make(map[string]bool)
+	for _, block := range fn.Blocks {
+		for _, instr := range block.Instrs {
+			call, ok := instr.(*ssa.Call)
+			if !ok {
+				continue
+			}
+			if pcs, matched, resolved := parsePermCalls(call, "Allow"); matched {
+				if !resolved {
+					unresolved = append(unresolved, call.Pos())
+				} else {
+					allows = append(allows, pcs...)
+				}
+				continue
+			}
+			if lib, matched, resolved := parseAllowLib(call); matched {
+				if !resolved {
+					unresolved = append(unresolved, call.Pos())
+				} else {
+					allowLibs[lib] = true
+				}
+				continue
+			}
+			if _, matched, _ := parsePermCalls(call, "Uses"); matched {
+				hasUses = true
+			}
+		}
+	}
+	return allows, allowLibs, hasUses, unresolved
+}
+
+// extractDirectCallees returns the set of static callee IDs invoked inside fn.
+func extractDirectCallees(fn *ssa.Function) []string {
+	seen := make(map[string]struct{})
+	var callees []string
+
+	for _, block := range fn.Blocks {
+		for _, instr := range block.Instrs {
+			call, ok := instr.(*ssa.Call)
+			if !ok {
+				continue
+			}
+			callee := call.Call.StaticCallee()
+			if callee == nil || isPgoAnyCall(call) {
+				continue
+			}
+			id := funcID(callee)
+			if _, exists := seen[id]; !exists {
+				seen[id] = struct{}{}
+				callees = append(callees, id)
+			}
+		}
+	}
+
+	return callees
+}
+
+func isPgoAnyCall(call *ssa.Call) bool {
+	callee := call.Call.StaticCallee()
+	return callee != nil && callee.Pkg != nil && callee.Pkg.Pkg != nil && callee.Pkg.Pkg.Path() == pgoPkgPath
+}
+
+// funcID returns a stable, unique identifier for an SSA function.
+func funcID(fn *ssa.Function) string {
+	return fn.String()
+}

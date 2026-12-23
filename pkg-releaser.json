@@ -1,0 +1,11 @@
+{
+	"module-prefix": "github.com/Liphium/pgo",
+	"dependency-tree": [
+		[
+			{ "path": ".", "version": "v0" }
+		],
+		[
+			{ "path": "checker", "version": "v0" }
+		]
+	]
+}

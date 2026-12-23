@@ -1,0 +1,28 @@
+# Go workspace
+go.work
+go.work.sum
+
+# Binaries & build outputs
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+/pgo
+
+# Coverage
+coverage.txt
+coverage.html
+
+# Rust / Zed extension
+extensions/zed/target/
+extensions/zed/extension.wasm
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

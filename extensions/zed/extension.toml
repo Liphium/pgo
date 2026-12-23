@@ -1,0 +1,11 @@
+id = "pgo"
+name = "pgo"
+description = "Static permission checker and language server for Go"
+version = "0.1.0"
+schema_version = 1
+authors = ["Liphium"]
+repository = "https://github.com/Liphium/pgo"
+
+[language_servers.pgo]
+name = "pgo"
+languages = ["Go"]

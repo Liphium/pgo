@@ -1,0 +1,281 @@
+package checker_test
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/Liphium/pgo/checker"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/tools/go/packages"
+)
+
+func checkSource(t *testing.T, src string) []checker.Violation {
+	t.Helper()
+
+	repoRoot, err := filepath.Abs("..")
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	goMod := "module testpkg\n\ngo 1.27.4\n\nrequire github.com/Liphium/pgo v0.0.0\n\nreplace github.com/Liphium/pgo => " + repoRoot + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644))
+
+	pkgs, err := packages.Load(&packages.Config{
+		Mode: packages.LoadAllSyntax,
+		Dir:  dir,
+		Env:  append(os.Environ(), "GOWORK=off"),
+	}, ".")
+	require.NoError(t, err)
+	require.Len(t, pkgs, 1)
+	require.Empty(t, pkgs[0].Errors, "test source failed to compile: %v", pkgs[0].Errors)
+
+	violations := checker.CheckPlacement(pkgs)
+	idx := checker.NewIndex()
+	idx.UpdatePackages(pkgs)
+	violations = append(violations, idx.CheckAll()...)
+	return violations
+}
+
+func TestHierarchyAndParams(t *testing.T) {
+	src := `package testpkg
+
+import "github.com/Liphium/pgo"
+
+var (
+	PermGet    = pgo.Perm()
+	PermUpdate = pgo.Perm(PermGet)
+)
+
+type UserId string
+
+func get(u UserId) {
+	pgo.Uses(PermGet, u)
+}
+
+func update(u UserId) {
+	pgo.Uses(PermUpdate, u)
+}
+
+func ValidHierarchy(u UserId) {
+	pgo.Allow(PermUpdate, u)
+	get(u)
+	update(u)
+}
+
+func ValidWildcard(u UserId) {
+	pgo.Allow(PermGet)
+	get(u)
+}
+
+func InvalidParam(u1, u2 UserId) {
+	pgo.Allow(PermGet, u2)
+	get(u1)
+}
+`
+	violations := checkSource(t, src)
+	require.Len(t, violations, 1)
+	assert.Equal(t, "InvalidParam", violations[0].Func)
+	assert.Contains(t, violations[0].Message, "missing permission PermGet(u1)")
+	assert.Equal(t, "pgo.Allow(PermGet, u1)", violations[0].Suggestion)
+}
+
+func TestDeadConstantBranches(t *testing.T) {
+	src := `package testpkg
+
+import "github.com/Liphium/pgo"
+
+var (
+	PermGet    = pgo.Perm()
+	PermUpdate = pgo.Perm(PermGet)
+)
+
+func helper(write bool) {
+	pgo.Uses(PermGet)
+	if write {
+		pgo.Uses(PermUpdate)
+	}
+}
+
+func ReadOnly() {
+	pgo.Allow(PermGet)
+	helper(false)
+}
+`
+	violations := checkSource(t, src)
+	assert.Empty(t, violations)
+}
+
+func TestEnterExitBlocks(t *testing.T) {
+	src := `package testpkg
+
+import (
+	"os"
+
+	"github.com/Liphium/pgo"
+)
+
+var PermFS = pgo.Perm()
+
+func ValidEnterExit() {
+	pgo.Allow(PermFS)
+	pgo.Enter(PermFS)
+	_ = os.Getenv("HOME")
+	pgo.Exit(PermFS)
+}
+
+func UnclosedEnter(cond bool) {
+	pgo.Allow(PermFS)
+	pgo.Enter(PermFS)
+	if cond {
+		return
+	}
+	pgo.Exit(PermFS)
+}
+
+func DeferredExit() {
+	pgo.Allow(PermFS)
+	pgo.Enter(PermFS)
+	defer pgo.Exit(PermFS)
+}
+`
+	violations := checkSource(t, src)
+	var msgs []string
+	for _, v := range violations {
+		msgs = append(msgs, v.Func+": "+v.Message)
+	}
+	assert.True(t, containsSubstr(msgs, "UnclosedEnter: unclosed pgo.Enter"), "expected unclosed Enter violation, got %v", msgs)
+	assert.True(t, containsSubstr(msgs, "DeferredExit: pgo.Exit cannot be used in a defer statement"), "expected defer Exit violation, got %v", msgs)
+}
+
+func TestExternalPackagesAndAllowLib(t *testing.T) {
+	src := `package testpkg
+
+import (
+	"os"
+	"strings"
+
+	"github.com/Liphium/pgo"
+)
+
+var PermRead = pgo.Perm()
+
+func PureStdlibAllowed() {
+	pgo.Allow(PermRead)
+	_ = strings.TrimSpace(" hi ")
+}
+
+func ExternalDenied() {
+	pgo.Allow(PermRead)
+	_ = os.Getenv("SECRET")
+}
+
+func ExternalAllowedViaLib() {
+	pgo.AllowLib("os")
+	_ = os.Getenv("SECRET")
+}
+
+func wrapperUses() {
+	pgo.Uses(PermRead)
+	_ = os.Getenv("SECRET")
+}
+
+func ExternalAllowedViaUses() {
+	pgo.Allow(PermRead)
+	wrapperUses()
+}
+`
+	violations := checkSource(t, src)
+	require.Len(t, violations, 1)
+	assert.Equal(t, "ExternalDenied", violations[0].Func)
+	assert.Contains(t, violations[0].Message, `external package "os" is not allowed`)
+	assert.Equal(t, `pgo.AllowLib("os")`, violations[0].Suggestion)
+}
+
+func TestInterfaceSupport(t *testing.T) {
+	src := `package testpkg
+
+import "github.com/Liphium/pgo"
+
+var (
+	PermGet    = pgo.Perm()
+	PermDelete = pgo.Perm()
+)
+
+type Store interface {
+	Fetch(id string)
+}
+
+type readStore struct{}
+
+func (r *readStore) Fetch(id string) {
+	pgo.Uses(PermGet, id)
+}
+
+type deleteStore struct{}
+
+func (d *deleteStore) Fetch(id string) {
+	pgo.Uses(PermDelete, id)
+}
+
+func ConcreteKnown(id string) {
+	pgo.Allow(PermGet, id)
+	var s Store = &readStore{}
+	s.Fetch(id)
+}
+
+func InterfaceParam(s Store, id string) {
+	pgo.Allow(PermGet, id)
+	s.Fetch(id)
+}
+`
+	violations := checkSource(t, src)
+	require.Len(t, violations, 1)
+	assert.Equal(t, "InterfaceParam", violations[0].Func)
+	assert.Contains(t, violations[0].Message, "missing permission PermDelete")
+}
+
+func TestPlacementRules(t *testing.T) {
+	src := `package testpkg
+
+import "github.com/Liphium/pgo"
+
+var PermGet = pgo.Perm()
+
+func BadAllowAfterStmt() {
+	x := 1
+	_ = x
+	pgo.Allow(PermGet)
+}
+
+func BadAllowInBranch(b bool) {
+	if b {
+		pgo.Allow(PermGet)
+	}
+}
+
+func GoodUsesInBranch(b bool) {
+	if b {
+		pgo.Uses(PermGet)
+	}
+}
+`
+	violations := checkSource(t, src)
+	require.Len(t, violations, 2)
+	assert.Equal(t, "BadAllowAfterStmt", violations[0].Func)
+	assert.Equal(t, "BadAllowInBranch", violations[1].Func)
+}
+
+func containsSubstr(items []string, sub string) bool {
+	for _, s := range items {
+		if len(s) >= len(sub) {
+			for i := 0; i <= len(s)-len(sub); i++ {
+				if s[i:i+len(sub)] == sub {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
