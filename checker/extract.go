@@ -21,6 +21,7 @@ type PermCall struct {
 	PermName string
 	Params   []PermParam
 	Pos      token.Pos
+	RootIdx  int
 }
 
 // Format renders a human-readable summary of the permission call (e.g. "PermGet(user2)" or "PermGet").
@@ -114,8 +115,9 @@ func parseAllowLib(call *ssa.Call) ([]string, bool, bool) {
 }
 
 // extractFuncDecls collects all pgo.Allow and pgo.AllowLib declarations in fn.
-func extractFuncDecls(fn *ssa.Function) (allows []PermCall, allowLibs map[string]bool, unresolved []token.Pos) {
+func extractFuncDecls(fn *ssa.Function) (allows []PermCall, allowLibs map[string]bool, allowLibPos map[string]token.Pos, unresolved []token.Pos) {
 	allowLibs = make(map[string]bool)
+	allowLibPos = make(map[string]token.Pos)
 	for _, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
 			call, ok := instr.(*ssa.Call)
@@ -126,7 +128,10 @@ func extractFuncDecls(fn *ssa.Function) (allows []PermCall, allowLibs map[string
 				if !resolved {
 					unresolved = append(unresolved, call.Pos())
 				} else {
-					allows = append(allows, pcs...)
+					for _, pc := range pcs {
+						pc.RootIdx = len(allows)
+						allows = append(allows, pc)
+					}
 				}
 				continue
 			}
@@ -136,13 +141,16 @@ func extractFuncDecls(fn *ssa.Function) (allows []PermCall, allowLibs map[string
 				} else {
 					for _, lib := range libs {
 						allowLibs[lib] = true
+						if _, exists := allowLibPos[lib]; !exists {
+							allowLibPos[lib] = call.Pos()
+						}
 					}
 				}
 				continue
 			}
 		}
 	}
-	return allows, allowLibs, unresolved
+	return allows, allowLibs, allowLibPos, unresolved
 }
 
 // extractDirectCallees returns the set of static callee IDs invoked inside fn.

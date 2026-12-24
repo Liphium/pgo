@@ -21,6 +21,7 @@ type Violation struct {
 	Suggestion string
 	InsertPos  token.Position
 	InsertText string
+	Warning    bool
 }
 
 func (v Violation) String() string {

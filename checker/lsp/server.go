@@ -148,7 +148,7 @@ func (s *Server) checkFile(uri string) {
 
 	dir := filepath.Dir(filePath)
 	pkgs, err := packages.Load(&packages.Config{
-		Mode: packages.LoadAllSyntax,
+		Mode: packages.LoadAllSyntax | packages.NeedModule,
 		Dir:  dir,
 	}, ".")
 	if err != nil || len(pkgs) == 0 {
@@ -195,9 +195,13 @@ func (s *Server) publishDiagnostics(uri string, violations []checker.Violation) 
 		if v.Suggestion != "" {
 			msg += fmt.Sprintf("\nhint: add %s", v.Suggestion)
 		}
+		severity := 1 // Error
+		if v.Warning {
+			severity = 2 // Warning
+		}
 		diags = append(diags, map[string]any{
 			"range":    toLSPRange(v),
-			"severity": 1, // Error
+			"severity": severity,
 			"source":   "pgo",
 			"message":  msg,
 		})

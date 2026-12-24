@@ -24,6 +24,7 @@ type FuncInfo struct {
 	AllowLibHasArgs   bool
 	Allows            []PermCall
 	AllowLibs         map[string]bool
+	AllowLibPos       map[string]token.Pos
 	UnresolvedAllows  []token.Pos
 	Calls            []string
 	SSA              *ssa.Function
@@ -116,7 +117,7 @@ func (idx *Index) indexFunction(pkgPath string, origPkg *packages.Package, fset 
 
 	insertPos := findFuncInsertPos(fset, fn)
 	allowLibInsertPos, allowLibHasArgs := findAllowLibInsertPos(fset, typesInfo, fn)
-	allows, allowLibs, unresolved := extractFuncDecls(fn)
+	allows, allowLibs, allowLibPos, unresolved := extractFuncDecls(fn)
 	callees := extractDirectCallees(fn)
 	info := &FuncInfo{
 		ID:                id,
@@ -131,6 +132,7 @@ func (idx *Index) indexFunction(pkgPath string, origPkg *packages.Package, fset 
 		AllowLibHasArgs:   allowLibHasArgs,
 		Allows:            allows,
 		AllowLibs:         allowLibs,
+		AllowLibPos:       allowLibPos,
 		UnresolvedAllows:  unresolved,
 		Calls:             callees,
 		SSA:               fn,

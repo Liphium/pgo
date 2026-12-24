@@ -20,7 +20,7 @@ func Test(t testing.TB, patterns ...string) {
 	t.Helper()
 
 	cfg := &packages.Config{
-		Mode: packages.LoadAllSyntax,
+		Mode: packages.LoadAllSyntax | packages.NeedModule,
 	}
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
@@ -80,11 +80,13 @@ func findModuleRoot() string {
 }
 
 type entryContext struct {
-	info      *FuncInfo
-	callPos   token.Pos
-	callArgs  []ssa.Value
-	allowed   []string
-	allowLibs map[string]bool
+	info       *FuncInfo
+	callPos    token.Pos
+	callArgs   []ssa.Value
+	allowed    []string
+	allowLibs  map[string]bool
+	usedAllows map[int]bool
+	usedLibs   map[string]bool
 }
 
 // CheckAll verifies every function in the index that declares at least one pgo.Allow or pgo.AllowLib.
@@ -157,12 +159,44 @@ func (idx *Index) CheckFunction(fnID string) []Violation {
 	}
 
 	ctx := entryContext{
-		info:      info,
-		allowed:   allowed,
-		allowLibs: info.AllowLibs,
+		info:       info,
+		allowed:    allowed,
+		allowLibs:  info.AllowLibs,
+		usedAllows: make(map[int]bool),
+		usedLibs:   make(map[string]bool),
 	}
 	active := map[string]bool{info.ID: true}
 	violations = append(violations, idx.walkFunc(ctx, info.SSA, info.Fset, info.Files, info.Allows, nil, nil, active, []string{info.Name})...)
+
+	for i, allow := range info.Allows {
+		if !ctx.usedAllows[i] {
+			start, end := findCallRange(info.Fset, info.Files, allow.Pos)
+			violations = append(violations, Violation{
+				Position:  start,
+				End:       end,
+				Func:      info.Name,
+				Message:   fmt.Sprintf("unnecessary permission %s", allow.Format()),
+				CallStack: []string{info.Name},
+				Allowed:   allowed,
+				Warning:   true,
+			})
+		}
+	}
+	for lib := range info.AllowLibs {
+		if !ctx.usedLibs[lib] {
+			start, end := findCallRange(info.Fset, info.Files, info.AllowLibPos[lib])
+			violations = append(violations, Violation{
+				Position:  start,
+				End:       end,
+				Func:      info.Name,
+				Message:   fmt.Sprintf("unnecessary pgo.AllowLib(%q)", lib),
+				CallStack: []string{info.Name},
+				Allowed:   allowed,
+				Warning:   true,
+			})
+		}
+	}
+
 	return violations
 }
 
@@ -230,7 +264,7 @@ func (idx *Index) walkFunc(
 					violations = append(violations, makeEntryViolation(ctx, call.Pos(), fset, files, callStack, "pgo.Uses permission or arguments could not be statically resolved", "", ""))
 				} else {
 					for _, use := range uses {
-						if !idx.isAllowed(grants, use, knownConsts) {
+						if !idx.isAllowed(grants, use, knownConsts, ctx.usedAllows) {
 							violations = append(violations, makeMissingPermViolation(ctx, call.Pos(), fset, files, callStack, use, fn.Params))
 						}
 					}
@@ -243,7 +277,7 @@ func (idx *Index) walkFunc(
 					violations = append(violations, makeEntryViolation(ctx, call.Pos(), fset, files, callStack, "pgo.Enter permission or arguments could not be statically resolved", "", ""))
 				} else {
 					for _, enter := range enters {
-						if !idx.isAllowed(grants, enter, knownConsts) {
+						if !idx.isAllowed(grants, enter, knownConsts, ctx.usedAllows) {
 							violations = append(violations, makeMissingPermViolation(ctx, call.Pos(), fset, files, callStack, enter, fn.Params))
 						}
 						entered[enter.PermID]++
@@ -293,13 +327,22 @@ func (idx *Index) walkFunc(
 				callArgs = append([]ssa.Value{call.Call.Value}, call.Call.Args...)
 			}
 
+			currentPkgPath := ""
+			if fn.Pkg != nil && fn.Pkg.Pkg != nil {
+				currentPkgPath = fn.Pkg.Pkg.Path()
+			}
+
 			for _, callee := range callees {
-				// Check external package calls: denied unless pure stdlib or explicitly AllowLib'd.
+				// Check cross-package calls: any package other than the entrypoint's own package (and pgo / pure stdlib) requires AllowLib.
 				if callee.Pkg != nil && callee.Pkg.Pkg != nil {
 					calleePkgPath := callee.Pkg.Pkg.Path()
-					if isExternalPackage(calleePkgPath, ctx.info.ModulePath, ctx.info.PkgPath) {
-						if !isPureStdlib(calleePkgPath) && !ctx.allowLibs[calleePkgPath] {
-							msg := fmt.Sprintf("external package %q is not allowed (add pgo.AllowLib(%q))", calleePkgPath, calleePkgPath)
+					external := isExternalPackage(calleePkgPath, ctx.info.ModulePath, ctx.info.PkgPath)
+					crossPkg := calleePkgPath != ctx.info.PkgPath && calleePkgPath != currentPkgPath && calleePkgPath != pgoPkgPath
+					if (external || crossPkg) && !isPureStdlib(calleePkgPath) {
+						if ctx.allowLibs[calleePkgPath] {
+							ctx.usedLibs[calleePkgPath] = true
+						} else {
+							msg := fmt.Sprintf("package %q is not allowed (add pgo.AllowLib(%q))", calleePkgPath, calleePkgPath)
 							sugg := fmt.Sprintf("pgo.AllowLib(%q)", calleePkgPath)
 							v := makeEntryViolation(ctx, call.Pos(), fset, files, callStack, msg, calleePkgPath, sugg)
 							if ctx.info.AllowLibInsertPos.IsValid() {
@@ -312,6 +355,8 @@ func (idx *Index) walkFunc(
 							}
 							violations = append(violations, v)
 						}
+					}
+					if external {
 						continue
 					}
 				}
@@ -341,7 +386,7 @@ func (idx *Index) walkFunc(
 
 				if calleeInfo != nil && len(calleeInfo.Allows) > 0 {
 					for _, req := range calleeInfo.Allows {
-						if !idx.isAllowed(remappedGrants, req, calleeConsts) {
+						if !idx.isAllowed(remappedGrants, req, calleeConsts, ctx.usedAllows) {
 							violations = append(violations, makeMissingPermViolation(childCtx, call.Pos(), fset, files, callStack, req, targetSSA.Params))
 						}
 					}
@@ -462,13 +507,16 @@ func makeEntryViolation(ctx entryContext, localPos token.Pos, localFset *token.F
 	}
 }
 
-// isAllowed reports whether any grant in grants satisfies the required permission and all of its parameters.
-func (idx *Index) isAllowed(grants []PermCall, req PermCall, knownConsts map[ssa.Value]constant.Value) bool {
+// isAllowed reports whether any grant in grants satisfies the required permission and all of its parameters, recording the matched root grant index in usedAllows.
+func (idx *Index) isAllowed(grants []PermCall, req PermCall, knownConsts map[ssa.Value]constant.Value, usedAllows map[int]bool) bool {
 	for _, grant := range grants {
 		if !idx.perms.Implies(grant.PermID, req.PermID) {
 			continue
 		}
 		if len(grant.Params) == 0 {
+			if usedAllows != nil {
+				usedAllows[grant.RootIdx] = true
+			}
 			return true
 		}
 		if len(grant.Params) != len(req.Params) {
@@ -483,6 +531,9 @@ func (idx *Index) isAllowed(grants []PermCall, req PermCall, knownConsts map[ssa
 			}
 		}
 		if allMatch {
+			if usedAllows != nil {
+				usedAllows[grant.RootIdx] = true
+			}
 			return true
 		}
 	}
@@ -595,6 +646,7 @@ func remapGrants(grants []PermCall, args []ssa.Value, params []*ssa.Parameter, k
 				PermName: grant.PermName,
 				Params:   combo,
 				Pos:      grant.Pos,
+				RootIdx:  grant.RootIdx,
 			})
 		}
 	}

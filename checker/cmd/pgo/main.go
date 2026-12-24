@@ -42,7 +42,7 @@ func runCheck(patterns []string) {
 	}
 
 	pkgs, err := packages.Load(&packages.Config{
-		Mode: packages.LoadAllSyntax,
+		Mode: packages.LoadAllSyntax | packages.NeedModule,
 	}, patterns...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: failed to load packages: %v\n", err)

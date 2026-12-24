@@ -23,7 +23,7 @@ func checkSource(t *testing.T, src string) []checker.Violation {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644))
 
 	pkgs, err := packages.Load(&packages.Config{
-		Mode: packages.LoadAllSyntax,
+		Mode: packages.LoadAllSyntax | packages.NeedModule,
 		Dir:  dir,
 		Env:  append(os.Environ(), "GOWORK=off"),
 	}, ".")
@@ -74,7 +74,7 @@ func InvalidParam(u1, u2 UserId) {
 	get(u1)
 }
 `
-	violations := checkSource(t, src)
+	violations := errorsOnly(checkSource(t, src))
 	require.Len(t, violations, 1)
 	assert.Equal(t, "InvalidParam", violations[0].Func)
 	assert.Contains(t, violations[0].Message, "missing permission PermGet(u1)")
@@ -201,7 +201,7 @@ func ExistingAllowLibSuggestion() {
 	_ = os.Getenv("SECRET")
 }
 `
-	violations := checkSource(t, src)
+	violations := errorsOnly(checkSource(t, src))
 	byFunc := make(map[string]checker.Violation, len(violations))
 	for _, v := range violations {
 		byFunc[v.Func] = v
@@ -211,25 +211,88 @@ func ExistingAllowLibSuggestion() {
 
 	v, ok := byFunc["ExternalDenied"]
 	require.True(t, ok)
-	assert.Contains(t, v.Message, `external package "os" is not allowed`)
+	assert.Contains(t, v.Message, `package "os" is not allowed`)
 	assert.Equal(t, `pgo.AllowLib("os")`, v.Suggestion)
 	assert.Empty(t, v.InsertText)
 
 	v, ok = byFunc["ExternalDeniedEvenWithUses"]
 	require.True(t, ok)
-	assert.Contains(t, v.Message, `external package "os" is not allowed`)
+	assert.Contains(t, v.Message, `package "os" is not allowed`)
 
 	v, ok = byFunc["ExternalDeniedEvenWithEnter"]
 	require.True(t, ok)
-	assert.Contains(t, v.Message, `external package "os" is not allowed`)
+	assert.Contains(t, v.Message, `package "os" is not allowed`)
 
 	v, ok = byFunc["ExistingAllowLibSuggestion"]
 	require.True(t, ok)
-	assert.Contains(t, v.Message, `external package "os" is not allowed`)
+	assert.Contains(t, v.Message, `package "os" is not allowed`)
 	assert.Equal(t, `pgo.AllowLib("os")`, v.Suggestion)
 	assert.Equal(t, `, "os"`, v.InsertText)
 	assert.Equal(t, 47, v.InsertPos.Line)
 	assert.Equal(t, 21, v.InsertPos.Column)
+}
+
+func TestInternalPackageRequiresAllowLib(t *testing.T) {
+	repoRoot, err := filepath.Abs("..")
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	goMod := "module testmod\n\ngo 1.27.4\n\nrequire github.com/Liphium/pgo v0.0.0\n\nreplace github.com/Liphium/pgo => " + repoRoot + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "db"), 0o755))
+
+	dbSrc := `package db
+
+import "github.com/Liphium/pgo"
+
+var PermRead = pgo.Perm()
+
+func Get() {
+	pgo.Uses(PermRead)
+	helper()
+}
+
+func helper() {}
+`
+	mainSrc := `package testmod
+
+import (
+	"github.com/Liphium/pgo"
+	"testmod/db"
+)
+
+func DeniedWithoutAllowLib() {
+	pgo.Allow(db.PermRead)
+	db.Get()
+}
+
+func AllowedWithAllowLib() {
+	pgo.Allow(db.PermRead)
+	pgo.AllowLib("testmod/db")
+	db.Get()
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "db", "db.go"), []byte(dbSrc), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o644))
+
+	pkgs, err := packages.Load(&packages.Config{
+		Mode: packages.LoadAllSyntax | packages.NeedModule,
+		Dir:  dir,
+		Env:  append(os.Environ(), "GOWORK=off"),
+	}, "./...")
+	require.NoError(t, err)
+	for _, p := range pkgs {
+		require.Empty(t, p.Errors)
+	}
+
+	idx := checker.NewIndex()
+	idx.UpdatePackages(pkgs)
+	violations := idx.CheckAll()
+
+	require.Len(t, violations, 1)
+	assert.Equal(t, "DeniedWithoutAllowLib", violations[0].Func)
+	assert.Contains(t, violations[0].Message, `package "testmod/db" is not allowed`)
+	assert.Equal(t, `pgo.AllowLib("testmod/db")`, violations[0].Suggestion)
 }
 
 func TestInterfaceSupport(t *testing.T) {
@@ -300,10 +363,56 @@ func GoodUsesInBranch(b bool) {
 	}
 }
 `
-	violations := checkSource(t, src)
+	violations := errorsOnly(checkSource(t, src))
 	require.Len(t, violations, 2)
 	assert.Equal(t, "BadAllowAfterStmt", violations[0].Func)
 	assert.Equal(t, "BadAllowInBranch", violations[1].Func)
+}
+
+func TestUnnecessaryPermissions(t *testing.T) {
+	src := `package testpkg
+
+import (
+	"os"
+
+	"github.com/Liphium/pgo"
+)
+
+var (
+	PermGet    = pgo.Perm()
+	PermUpdate = pgo.Perm()
+)
+
+func get() {
+	pgo.Uses(PermGet)
+}
+
+func ExtraPermsAndLib() {
+	pgo.Allow(PermGet, PermUpdate)
+	pgo.AllowLib("os", "time")
+	get()
+	_ = os.Getenv("HOME")
+}
+`
+	violations := checkSource(t, src)
+	require.Len(t, violations, 2)
+	var msgs []string
+	for _, v := range violations {
+		assert.True(t, v.Warning)
+		msgs = append(msgs, v.Message)
+	}
+	assert.Contains(t, msgs, "unnecessary permission PermUpdate")
+	assert.Contains(t, msgs, `unnecessary pgo.AllowLib("time")`)
+}
+
+func errorsOnly(violations []checker.Violation) []checker.Violation {
+	var out []checker.Violation
+	for _, v := range violations {
+		if !v.Warning {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func TestHelper(t *testing.T) {
