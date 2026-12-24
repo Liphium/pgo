@@ -2,33 +2,60 @@
 
 > Note: This is an early prototype built with AI assistance and is not production-ready.
 
-Static permission checker and language server for Go.
+Static permission checker and language server, to be sure your agents don't add side effects.
 
-`pgo` lets you declare permissions on sensitive operations (`pgo.Uses`, `pgo.Enter`/`pgo.Exit`) and explicitly grant them at function boundaries (`pgo.Allow`, `pgo.AllowLib`). Everything is plain Go with zero runtime overhead — `github.com/Liphium/pgo` has zero external dependencies.
+## Usage
 
-## Quick Example
+1. Define permissions:
 
 ```go
-package example
-
-import "github.com/Liphium/pgo"
-
 var (
 	PermGet    = pgo.Perm()
 	PermUpdate = pgo.Perm(PermGet) // implies PermGet
 )
+```
 
+2. Write your function like normal, and wrap the critical sections with permissions:
+
+```go
 func Get(user UserId) error {
-	pgo.Uses(PermGet, user)
+	pgo.Uses(PermGet, user) // This wraps the entire function
+	// ...
 	return nil
 }
 
-func Route(user, user2 UserId) {
-	pgo.Allow(PermGet, user2)
+func Update(user UserId, data any) error {
 
-	Get(user) // error: missing permission PermGet(user)
+	// Same, but you might also just wanna use the blocks in case you have constants
+	// blocking different branches. pgo can automatically skip those for checks.
+	
+	pgo.Enter(PermUpdate, user) // Open the block
+	// ...
+	pgo.Exit(PermUpdate, user) // Close the block
+	
+	return nil
 }
 ```
+
+3. Write the code:
+
+```go
+func ChangeUsername(user UserId, username string) {
+	pgo.Allow(PermGet, user)
+	
+	Update(user, username) // error: missing permission
+}
+
+func GetOrCreate(user UserId) {
+	pgo.Allow(PermUpdate, user)
+	
+	Get(user) // no error: PermUpdate implies PermGet
+
+	// ...
+}
+```
+
+On top of this, pgo also disallows external library calls. For all external libraries used, you need to specify `pgo.AllowLib`. We do this to make sure permissions are not just enforced, but also keep their promises to do nothing else. `pgo.AllowLib` makes this super easy.
 
 ### API
 
