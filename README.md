@@ -62,7 +62,7 @@ func GetOrCreate(user UserId) {
 }
 ```
 
-On top of this, pgo also disallows external library calls. For all external libraries used, you need to specify `pgo.AllowLib`. We do this to make sure permissions are not just enforced, but also keep their promises to do nothing else. `pgo.AllowLib` makes this super easy.
+On top of this, pgo also disallows calls to other packages. For all packages used, you need to specify `pgo.AllowLib`. We do this to make sure permissions are not just enforced, but also keep their promise to do nothing else. `pgo.AllowLib` makes this super easy.
 
 ### API
 
