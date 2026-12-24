@@ -6,7 +6,13 @@ Static permission checker and language server, to be sure your agents don't add 
 
 ## Usage
 
-1. Define permissions:
+1. Install the package:
+
+```sh
+go get github.com/Liphium/pgo@latest
+```
+
+2. Define permissions:
 
 ```go
 var (
@@ -15,7 +21,7 @@ var (
 )
 ```
 
-2. Write your function like normal, and wrap the critical sections with permissions:
+3. Write your function like normal, and wrap the critical sections with permissions:
 
 ```go
 func Get(user UserId) error {
@@ -37,7 +43,7 @@ func Update(user UserId, data any) error {
 }
 ```
 
-3. Write the code:
+4. Write the code:
 
 ```go
 func ChangeUsername(user UserId, username string) {
@@ -48,6 +54,7 @@ func ChangeUsername(user UserId, username string) {
 
 func GetOrCreate(user UserId) {
 	pgo.Allow(PermUpdate, user)
+	pgo.AllowLib("hello/world") // All external libs have to be allowed
 	
 	Get(user) // no error: PermUpdate implies PermGet
 
@@ -61,14 +68,17 @@ On top of this, pgo also disallows external library calls. For all external libr
 
 - `pgo.Perm(parents ...perm)` — defines a permission (optionally implying parent permissions).
 - `pgo.Allow(params ...any)` — grants permissions at the start of a function (e.g. `pgo.Allow(PermGet, user)` or wildcard `pgo.Allow(PermGet)`).
-- `pgo.AllowLib(lib string)` — allows calls to an external package at the start of a function (pure stdlib packages like `strings`, `slices`, `fmt`, `encoding/json` are always allowed).
+- `pgo.AllowLib(libs ...string)` — allows calls to external package(s) at the start of a function (pure stdlib packages like `strings`, `slices`, `fmt`, `encoding/json` are always allowed).
 - `pgo.Uses(params ...any)` — declares required permissions at the start of a function or branch; functions with `pgo.Uses` may call external packages.
 - `pgo.Enter(params ...any)` / `pgo.Exit(params ...any)` — scoped permission block allowing external calls until closed by `pgo.Exit` on every branch.
 
-## Install & Usage
+## Integration
+
+There are multiple ways to check your code with `pgo`. If you use it, you should probably get it into your tests and use our extension.
+
+### CLI
 
 ```sh
-go get github.com/Liphium/pgo
 go install github.com/Liphium/pgo/checker/cmd/pgo@latest
 ```
 
@@ -80,7 +90,31 @@ pgo check ./...
 pgo lsp
 ```
 
-## Zed Extension
+### Test integration
+
+1. Install the checker package:
+
+```sh
+go get github.com/Liphium/pgo/checker@latest
+```
+
+2. Add a test to check all of the packages in your project:
+
+```go
+package main
+
+import (
+	"testing"
+
+	"github.com/Liphium/pgo/checker"
+)
+
+func TestPermissions(t *testing.T) {
+	checker.Test(t)
+}
+```
+
+### Zed Extension
 
 The Zed extension lives in `extensions/zed` and runs `pgo lsp` alongside `gopls`, providing inline diagnostics and `Ctrl+.` quick fixes to insert missing `pgo.Allow(...)` declarations.
 
