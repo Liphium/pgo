@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"runtime/debug"
 
@@ -25,6 +26,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "pgo lsp error: %v\n", err)
 			os.Exit(1)
 		}
+	case "docs":
+		printDocs(os.Stdout)
 	case "help", "-h", "--help":
 		printHelp()
 	case "version", "-v", "--version":
@@ -86,8 +89,20 @@ func printHelp() {
 	fmt.Println("Usage:")
 	fmt.Println("  pgo check [packages...]   Check packages for permission violations (default: ./...)")
 	fmt.Println("  pgo lsp                   Start the pgo language server over stdio")
+	fmt.Println("  pgo docs                  Print pgo API documentation")
 	fmt.Println("  pgo version               Print version information")
 	fmt.Println("  pgo help                  Show this help message")
+}
+
+const docsText = "Installation: go get github.com/Liphium/pgo@latest\n\n" +
+	"- `pgo.Perm(parents ...perm)` — defines a permission (optionally implying parent permissions).\n" +
+	"- `pgo.Allow(params ...any)` — grants permissions at the start of a function (e.g. `pgo.Allow(PermGet, user)` or wildcard `pgo.Allow(PermGet)`).\n" +
+	"- `pgo.AllowLib(libs ...string)` — allows calls to external package(s) at the start of a function (pure stdlib packages like `strings`, `slices`, `fmt`, `encoding/json` are always allowed).\n" +
+	"- `pgo.Uses(params ...any)` — declares required permissions at the start of a function or branch (external package calls still require `pgo.AllowLib`).\n" +
+	"- `pgo.Enter(params ...any)` / `pgo.Exit(params ...any)` — scoped permission block requiring matching `pgo.Exit` on every branch (external package calls still require `pgo.AllowLib`).\n"
+
+func printDocs(w io.Writer) {
+	fmt.Fprint(w, docsText)
 }
 
 func buildVersion() string {
