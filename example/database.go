@@ -29,6 +29,7 @@ func Update(user UserId) error {
 
 func Get(user UserId) error {
 	pgo.Uses(PermGet, user)
+	pgo.Uses(PermUpdate)
 	return nil
 }
 

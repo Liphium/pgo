@@ -155,6 +155,7 @@ func TestExternalPackagesAndAllowLib(t *testing.T) {
 import (
 	"os"
 	"strings"
+	"time"
 
 	"github.com/Liphium/pgo"
 )
@@ -171,9 +172,10 @@ func ExternalDenied() {
 	_ = os.Getenv("SECRET")
 }
 
-func ExternalAllowedViaLib() {
-	pgo.AllowLib("os")
+func ExternalAllowedViaVariadicLib() {
+	pgo.AllowLib("os", "time")
 	_ = os.Getenv("SECRET")
+	_ = time.Now()
 }
 
 func wrapperUses() {
@@ -181,16 +183,53 @@ func wrapperUses() {
 	_ = os.Getenv("SECRET")
 }
 
-func ExternalAllowedViaUses() {
+func ExternalDeniedEvenWithUses() {
 	pgo.Allow(PermRead)
 	wrapperUses()
 }
+
+func ExternalDeniedEvenWithEnter() {
+	pgo.Allow(PermRead)
+	pgo.Enter(PermRead)
+	_ = os.Getenv("SECRET")
+	pgo.Exit(PermRead)
+}
+
+func ExistingAllowLibSuggestion() {
+	pgo.AllowLib("time")
+	_ = time.Now()
+	_ = os.Getenv("SECRET")
+}
 `
 	violations := checkSource(t, src)
-	require.Len(t, violations, 1)
-	assert.Equal(t, "ExternalDenied", violations[0].Func)
-	assert.Contains(t, violations[0].Message, `external package "os" is not allowed`)
-	assert.Equal(t, `pgo.AllowLib("os")`, violations[0].Suggestion)
+	byFunc := make(map[string]checker.Violation, len(violations))
+	for _, v := range violations {
+		byFunc[v.Func] = v
+	}
+
+	require.Len(t, violations, 4)
+
+	v, ok := byFunc["ExternalDenied"]
+	require.True(t, ok)
+	assert.Contains(t, v.Message, `external package "os" is not allowed`)
+	assert.Equal(t, `pgo.AllowLib("os")`, v.Suggestion)
+	assert.Empty(t, v.InsertText)
+
+	v, ok = byFunc["ExternalDeniedEvenWithUses"]
+	require.True(t, ok)
+	assert.Contains(t, v.Message, `external package "os" is not allowed`)
+
+	v, ok = byFunc["ExternalDeniedEvenWithEnter"]
+	require.True(t, ok)
+	assert.Contains(t, v.Message, `external package "os" is not allowed`)
+
+	v, ok = byFunc["ExistingAllowLibSuggestion"]
+	require.True(t, ok)
+	assert.Contains(t, v.Message, `external package "os" is not allowed`)
+	assert.Equal(t, `pgo.AllowLib("os")`, v.Suggestion)
+	assert.Equal(t, `, "os"`, v.InsertText)
+	assert.Equal(t, 47, v.InsertPos.Line)
+	assert.Equal(t, 21, v.InsertPos.Column)
 }
 
 func TestInterfaceSupport(t *testing.T) {
@@ -265,6 +304,10 @@ func GoodUsesInBranch(b bool) {
 	require.Len(t, violations, 2)
 	assert.Equal(t, "BadAllowAfterStmt", violations[0].Func)
 	assert.Equal(t, "BadAllowInBranch", violations[1].Func)
+}
+
+func TestHelper(t *testing.T) {
+	checker.Test(t)
 }
 
 func containsSubstr(items []string, sub string) bool {

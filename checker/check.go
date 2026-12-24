@@ -6,10 +6,78 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"os"
+	"path/filepath"
 	"strings"
+	"testing"
 
+	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 )
+
+// Test loads and checks the given package patterns (or the entire current Go module when no patterns are provided) and fails t if any load errors or permission violations are found.
+func Test(t testing.TB, patterns ...string) {
+	t.Helper()
+
+	cfg := &packages.Config{
+		Mode: packages.LoadAllSyntax,
+	}
+	if len(patterns) == 0 {
+		patterns = []string{"./..."}
+		if root := findModuleRoot(); root != "" {
+			cfg.Dir = root
+		}
+	}
+
+	pkgs, err := packages.Load(cfg, patterns...)
+	if err != nil {
+		t.Fatalf("pgo: failed to load packages: %v", err)
+	}
+
+	var pkgErrs []string
+	packages.Visit(pkgs, nil, func(p *packages.Package) {
+		for _, e := range p.Errors {
+			pkgErrs = append(pkgErrs, fmt.Sprintf("%s: %v", p.PkgPath, e))
+		}
+	})
+	if len(pkgErrs) > 0 {
+		t.Fatalf("pgo: package errors:\n%s", strings.Join(pkgErrs, "\n"))
+	}
+
+	violations := CheckPlacement(pkgs)
+	idx := NewIndex()
+	idx.UpdatePackages(pkgs)
+	violations = append(violations, idx.CheckAll()...)
+
+	if len(violations) > 0 {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "pgo: found %d permission violation(s):", len(violations))
+		for _, v := range violations {
+			fmt.Fprintf(&sb, "\n  %s", v.String())
+			if v.Suggestion != "" {
+				fmt.Fprintf(&sb, " (hint: add %s)", v.Suggestion)
+			}
+		}
+		t.Fatal(sb.String())
+	}
+}
+
+func findModuleRoot() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
 
 type entryContext struct {
 	info      *FuncInfo
@@ -94,7 +162,7 @@ func (idx *Index) CheckFunction(fnID string) []Violation {
 		allowLibs: info.AllowLibs,
 	}
 	active := map[string]bool{info.ID: true}
-	violations = append(violations, idx.walkFunc(ctx, info.SSA, info.Fset, info.Files, info.HasUses, info.Allows, nil, nil, active, []string{info.Name})...)
+	violations = append(violations, idx.walkFunc(ctx, info.SSA, info.Fset, info.Files, info.Allows, nil, nil, active, []string{info.Name})...)
 	return violations
 }
 
@@ -129,7 +197,6 @@ func (idx *Index) walkFunc(
 	fn *ssa.Function,
 	fset *token.FileSet,
 	files []*ast.File,
-	fnHasUses bool,
 	grants []PermCall,
 	knownConsts map[ssa.Value]constant.Value,
 	knownTypes map[ssa.Value]types.Type,
@@ -227,14 +294,23 @@ func (idx *Index) walkFunc(
 			}
 
 			for _, callee := range callees {
-				// Check external package calls: denied unless pure stdlib, explicitly AllowLib'd, inside an Enter block, or inside a function with pgo.Uses.
+				// Check external package calls: denied unless pure stdlib or explicitly AllowLib'd.
 				if callee.Pkg != nil && callee.Pkg.Pkg != nil {
 					calleePkgPath := callee.Pkg.Pkg.Path()
 					if isExternalPackage(calleePkgPath, ctx.info.ModulePath, ctx.info.PkgPath) {
-						if !isPureStdlib(calleePkgPath) && !ctx.allowLibs[calleePkgPath] && len(entered) == 0 && !fnHasUses {
-							msg := fmt.Sprintf("external package %q is not allowed (add pgo.AllowLib(%q) or wrap in pgo.Enter/pgo.Uses)", calleePkgPath, calleePkgPath)
+						if !isPureStdlib(calleePkgPath) && !ctx.allowLibs[calleePkgPath] {
+							msg := fmt.Sprintf("external package %q is not allowed (add pgo.AllowLib(%q))", calleePkgPath, calleePkgPath)
 							sugg := fmt.Sprintf("pgo.AllowLib(%q)", calleePkgPath)
-							violations = append(violations, makeEntryViolation(ctx, call.Pos(), fset, files, callStack, msg, calleePkgPath, sugg))
+							v := makeEntryViolation(ctx, call.Pos(), fset, files, callStack, msg, calleePkgPath, sugg)
+							if ctx.info.AllowLibInsertPos.IsValid() {
+								v.InsertPos = ctx.info.AllowLibInsertPos
+								if ctx.info.AllowLibHasArgs {
+									v.InsertText = fmt.Sprintf(", %q", calleePkgPath)
+								} else {
+									v.InsertText = fmt.Sprintf("%q", calleePkgPath)
+								}
+							}
+							violations = append(violations, v)
 						}
 						continue
 					}
@@ -246,12 +322,10 @@ func (idx *Index) walkFunc(
 				targetSSA := callee
 				targetFset := fset
 				targetFiles := files
-				targetHasUses := false
 				if calleeInfo != nil && calleeInfo.SSA != nil {
 					targetSSA = calleeInfo.SSA
 					targetFset = calleeInfo.Fset
 					targetFiles = calleeInfo.Files
-					targetHasUses = calleeInfo.HasUses
 				}
 
 				remappedGrants := remapGrants(grants, callArgs, targetSSA.Params, knownConsts)
@@ -280,7 +354,7 @@ func (idx *Index) walkFunc(
 
 				active[calleeID] = true
 				childStack := append(append([]string(nil), callStack...), callee.Name())
-				violations = append(violations, idx.walkFunc(childCtx, targetSSA, targetFset, targetFiles, targetHasUses, remappedGrants, calleeConsts, calleeTypes, active, childStack)...)
+				violations = append(violations, idx.walkFunc(childCtx, targetSSA, targetFset, targetFiles, remappedGrants, calleeConsts, calleeTypes, active, childStack)...)
 				delete(active, calleeID)
 			}
 		}

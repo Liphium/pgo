@@ -19,11 +19,12 @@ type FuncInfo struct {
 	File             string
 	Fset             *token.FileSet
 	Files            []*ast.File
-	InsertPos        token.Position
-	Allows           []PermCall
-	AllowLibs        map[string]bool
-	HasUses          bool
-	UnresolvedAllows []token.Pos
+	InsertPos         token.Position
+	AllowLibInsertPos token.Position
+	AllowLibHasArgs   bool
+	Allows            []PermCall
+	AllowLibs         map[string]bool
+	UnresolvedAllows  []token.Pos
 	Calls            []string
 	SSA              *ssa.Function
 }
@@ -103,32 +104,36 @@ func (idx *Index) indexFunction(pkgPath string, origPkg *packages.Package, fset 
 	}
 
 	var files []*ast.File
+	var typesInfo *types.Info
 	modulePath := ""
 	if origPkg != nil {
 		files = origPkg.Syntax
+		typesInfo = origPkg.TypesInfo
 		if origPkg.Module != nil {
 			modulePath = origPkg.Module.Path
 		}
 	}
 
 	insertPos := findFuncInsertPos(fset, fn)
-	allows, allowLibs, hasUses, unresolved := extractFuncDecls(fn)
+	allowLibInsertPos, allowLibHasArgs := findAllowLibInsertPos(fset, typesInfo, fn)
+	allows, allowLibs, unresolved := extractFuncDecls(fn)
 	callees := extractDirectCallees(fn)
 	info := &FuncInfo{
-		ID:               id,
-		Name:             fn.Name(),
-		PkgPath:          pkgPath,
-		ModulePath:       modulePath,
-		File:             file,
-		Fset:             fset,
-		Files:            files,
-		InsertPos:        insertPos,
-		Allows:           allows,
-		AllowLibs:        allowLibs,
-		HasUses:          hasUses,
-		UnresolvedAllows: unresolved,
-		Calls:            callees,
-		SSA:              fn,
+		ID:                id,
+		Name:              fn.Name(),
+		PkgPath:           pkgPath,
+		ModulePath:        modulePath,
+		File:              file,
+		Fset:              fset,
+		Files:             files,
+		InsertPos:         insertPos,
+		AllowLibInsertPos: allowLibInsertPos,
+		AllowLibHasArgs:   allowLibHasArgs,
+		Allows:            allows,
+		AllowLibs:         allowLibs,
+		UnresolvedAllows:  unresolved,
+		Calls:             callees,
+		SSA:               fn,
 	}
 
 	idx.funcs[id] = info
@@ -161,6 +166,44 @@ func findFuncInsertPos(fset *token.FileSet, fn *ssa.Function) token.Position {
 	pos.Line++
 	pos.Column = 1
 	return pos
+}
+
+// findAllowLibInsertPos returns the position inside an existing leading pgo.AllowLib(...) call where a new library argument can be appended, along with whether the call already has arguments.
+func findAllowLibInsertPos(fset *token.FileSet, info *types.Info, fn *ssa.Function) (token.Position, bool) {
+	if fset == nil || info == nil || fn.Syntax() == nil {
+		return token.Position{}, false
+	}
+	var body *ast.BlockStmt
+	switch s := fn.Syntax().(type) {
+	case *ast.FuncDecl:
+		body = s.Body
+	case *ast.FuncLit:
+		body = s.Body
+	}
+	if body == nil {
+		return token.Position{}, false
+	}
+	for _, stmt := range body.List {
+		exprStmt, ok := stmt.(*ast.ExprStmt)
+		if !ok {
+			break
+		}
+		call, ok := exprStmt.X.(*ast.CallExpr)
+		if !ok {
+			break
+		}
+		kind := pgoCallKind(info, call)
+		if kind == "" {
+			break
+		}
+		if kind == "AllowLib" {
+			if len(call.Args) > 0 {
+				return fset.Position(call.Args[len(call.Args)-1].End()), true
+			}
+			return fset.Position(call.Rparen), false
+		}
+	}
+	return token.Position{}, false
 }
 
 func (idx *Index) removePackage(pkgPath string) {

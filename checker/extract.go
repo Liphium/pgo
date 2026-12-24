@@ -90,23 +90,31 @@ func parsePermCalls(call *ssa.Call, kind string) ([]PermCall, bool, bool) {
 	return calls, true, true
 }
 
-// parseAllowLib extracts the library path string from a pgo.AllowLib("...") call.
-func parseAllowLib(call *ssa.Call) (string, bool, bool) {
+// parseAllowLib extracts one or more library path strings from a variadic pgo.AllowLib("...", "...") call.
+func parseAllowLib(call *ssa.Call) ([]string, bool, bool) {
 	if !isPgoCall(call, "AllowLib") {
-		return "", false, false
+		return nil, false, false
 	}
-	if len(call.Call.Args) != 1 {
-		return "", true, false
+	if len(call.Call.Args) == 0 {
+		return nil, true, false
 	}
-	c, ok := call.Call.Args[0].(*ssa.Const)
-	if !ok || c.Value == nil || c.Value.Kind() != constant.String {
-		return "", true, false
+	rawArgs, ok := unpackVariadicArgs(call.Call.Args[0])
+	if !ok || len(rawArgs) == 0 {
+		return nil, true, false
 	}
-	return constant.StringVal(c.Value), true, true
+	libs := make([]string, 0, len(rawArgs))
+	for _, raw := range rawArgs {
+		c, ok := raw.(*ssa.Const)
+		if !ok || c.Value == nil || c.Value.Kind() != constant.String {
+			return nil, true, false
+		}
+		libs = append(libs, constant.StringVal(c.Value))
+	}
+	return libs, true, true
 }
 
-// extractFuncDecls collects all pgo.Allow, pgo.AllowLib, and top-level pgo.Uses declarations in fn.
-func extractFuncDecls(fn *ssa.Function) (allows []PermCall, allowLibs map[string]bool, hasUses bool, unresolved []token.Pos) {
+// extractFuncDecls collects all pgo.Allow and pgo.AllowLib declarations in fn.
+func extractFuncDecls(fn *ssa.Function) (allows []PermCall, allowLibs map[string]bool, unresolved []token.Pos) {
 	allowLibs = make(map[string]bool)
 	for _, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
@@ -122,20 +130,19 @@ func extractFuncDecls(fn *ssa.Function) (allows []PermCall, allowLibs map[string
 				}
 				continue
 			}
-			if lib, matched, resolved := parseAllowLib(call); matched {
+			if libs, matched, resolved := parseAllowLib(call); matched {
 				if !resolved {
 					unresolved = append(unresolved, call.Pos())
 				} else {
-					allowLibs[lib] = true
+					for _, lib := range libs {
+						allowLibs[lib] = true
+					}
 				}
 				continue
 			}
-			if _, matched, _ := parsePermCalls(call, "Uses"); matched {
-				hasUses = true
-			}
 		}
 	}
-	return allows, allowLibs, hasUses, unresolved
+	return allows, allowLibs, unresolved
 }
 
 // extractDirectCallees returns the set of static callee IDs invoked inside fn.

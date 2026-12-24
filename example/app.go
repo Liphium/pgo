@@ -1,6 +1,8 @@
 package example
 
-import "github.com/Liphium/pgo"
+import (
+	"github.com/Liphium/pgo"
+)
 
 func Route(user, user2 UserId) {
 	pgo.Allow(PermGet, user2)

@@ -224,8 +224,8 @@ func (s *Server) handleCodeAction(msg rpcMessage) {
 	filePath := uriToPath(params.TextDocument.URI)
 	violations := s.lastByFile[filePath]
 
-	actions := make([]map[string]any, 0)
-	seen := make(map[string]bool)
+	overlappingFuncs := make([]string, 0)
+	seenFuncs := make(map[string]bool)
 	for _, v := range violations {
 		if v.Suggestion == "" || !v.InsertPos.IsValid() {
 			continue
@@ -233,16 +233,46 @@ func (s *Server) handleCodeAction(msg rpcMessage) {
 		if !rangesOverlap(toLSPRange(v), params.Range) {
 			continue
 		}
-		key := fmt.Sprintf("%d:%s", v.InsertPos.Line, v.Suggestion)
+		if v.Func != "" && !seenFuncs[v.Func] {
+			seenFuncs[v.Func] = true
+			overlappingFuncs = append(overlappingFuncs, v.Func)
+		}
+	}
+
+	actions := make([]map[string]any, 0)
+	hasAddAll := make(map[string]bool)
+	for _, fnName := range overlappingFuncs {
+		if action, ok := buildAddAllAction(params.TextDocument.URI, fnName, violations); ok {
+			actions = append(actions, action)
+			hasAddAll[fnName] = true
+		}
+	}
+
+	seen := make(map[string]bool)
+	for _, v := range violations {
+		if v.Suggestion == "" || !v.InsertPos.IsValid() || hasAddAll[v.Func] {
+			continue
+		}
+		if !rangesOverlap(toLSPRange(v), params.Range) {
+			continue
+		}
+
+		key := fmt.Sprintf("%d:%d:%s", v.InsertPos.Line, v.InsertPos.Column, v.Suggestion)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
 
 		insertLine := max(0, v.InsertPos.Line-1)
+		insertCol := max(0, v.InsertPos.Column-1)
+		newText := v.InsertText
+		if newText == "" {
+			insertCol = 0
+			newText = "\t" + v.Suggestion + "\n"
+		}
 		editRange := lspRange{
-			Start: lspPosition{Line: insertLine, Character: 0},
-			End:   lspPosition{Line: insertLine, Character: 0},
+			Start: lspPosition{Line: insertLine, Character: insertCol},
+			End:   lspPosition{Line: insertLine, Character: insertCol},
 		}
 
 		actions = append(actions, map[string]any{
@@ -253,7 +283,7 @@ func (s *Server) handleCodeAction(msg rpcMessage) {
 					params.TextDocument.URI: []map[string]any{
 						{
 							"range":   editRange,
-							"newText": "\t" + v.Suggestion + "\n",
+							"newText": newText,
 						},
 					},
 				},
@@ -262,6 +292,107 @@ func (s *Server) handleCodeAction(msg rpcMessage) {
 	}
 
 	s.sendResult(msg.ID, actions)
+}
+
+func buildAddAllAction(uri, fnName string, violations []checker.Violation) (map[string]any, bool) {
+	seen := make(map[string]bool)
+	var allowLines []string
+	var newLibs []string
+	var appendLibs []string
+	var lineInsertPos, libInsertPos checker.Violation
+	appendHasArgs := false
+
+	for _, v := range violations {
+		if v.Func != fnName || v.Suggestion == "" || !v.InsertPos.IsValid() {
+			continue
+		}
+		if seen[v.Suggestion] {
+			continue
+		}
+		seen[v.Suggestion] = true
+
+		if strings.HasPrefix(v.Suggestion, "pgo.AllowLib(") && v.Missing != "" {
+			if v.InsertText != "" {
+				if len(appendLibs) == 0 {
+					libInsertPos = v
+					appendHasArgs = strings.HasPrefix(v.InsertText, ",")
+				}
+				appendLibs = append(appendLibs, v.Missing)
+			} else {
+				if !lineInsertPos.InsertPos.IsValid() {
+					lineInsertPos = v
+				}
+				newLibs = append(newLibs, v.Missing)
+			}
+			continue
+		}
+
+		if !lineInsertPos.InsertPos.IsValid() {
+			lineInsertPos = v
+		}
+		allowLines = append(allowLines, v.Suggestion)
+	}
+
+	if len(allowLines)+len(newLibs)+len(appendLibs) <= 1 {
+		return nil, false
+	}
+
+	var edits []map[string]any
+	if len(appendLibs) > 0 {
+		quoted := make([]string, len(appendLibs))
+		for i, lib := range appendLibs {
+			quoted[i] = fmt.Sprintf("%q", lib)
+		}
+		newText := strings.Join(quoted, ", ")
+		if appendHasArgs {
+			newText = ", " + newText
+		}
+		line := max(0, libInsertPos.InsertPos.Line-1)
+		col := max(0, libInsertPos.InsertPos.Column-1)
+		edits = append(edits, map[string]any{
+			"range": lspRange{
+				Start: lspPosition{Line: line, Character: col},
+				End:   lspPosition{Line: line, Character: col},
+			},
+			"newText": newText,
+		})
+	}
+
+	var lines []string
+	lines = append(lines, allowLines...)
+	if len(newLibs) > 0 {
+		quoted := make([]string, len(newLibs))
+		for i, lib := range newLibs {
+			quoted[i] = fmt.Sprintf("%q", lib)
+		}
+		lines = append(lines, fmt.Sprintf("pgo.AllowLib(%s)", strings.Join(quoted, ", ")))
+	}
+	if len(lines) > 0 {
+		var sb strings.Builder
+		for _, l := range lines {
+			sb.WriteString("\t")
+			sb.WriteString(l)
+			sb.WriteString("\n")
+		}
+		line := max(0, lineInsertPos.InsertPos.Line-1)
+		edits = append(edits, map[string]any{
+			"range": lspRange{
+				Start: lspPosition{Line: line, Character: 0},
+				End:   lspPosition{Line: line, Character: 0},
+			},
+			"newText": sb.String(),
+		})
+	}
+
+	return map[string]any{
+		"title": fmt.Sprintf("Add all missing permissions to %s", fnName),
+		"kind":  "quickfix",
+		"edit": map[string]any{
+			"changes": map[string]any{
+				uri: edits,
+			},
+		},
+	}, true
 }
 
 type lspPosition struct {

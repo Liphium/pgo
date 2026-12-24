@@ -20,6 +20,7 @@ type Violation struct {
 	Missing    string
 	Suggestion string
 	InsertPos  token.Position
+	InsertText string
 }
 
 func (v Violation) String() string {
