@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/Liphium/pgo/compare/checker/v0.3.0...checker/v0.3.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* make docs text contain everything ([e313243](https://github.com/Liphium/pgo/commit/e3132430cd9a62c0c192928fbead94a31c73d902b0ce9c406563fb1ca327c230))
+
 ## [0.3.0](https://github.com/Liphium/pgo/compare/checker/v0.2.0...checker/v0.3.0) (2026-12-24)
 
 
