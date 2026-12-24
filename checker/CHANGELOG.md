@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0](https://github.com/Liphium/pgo/compare/checker/v0.3.1...checker/v0.4.0) (2026-12-24)
+
+
+### Features
+
+* AllowLib needs everything to be allowed ([d44b78a](https://github.com/Liphium/pgo/commit/d44b78ab175ca0b3c9db9d8975222c412c65c911097833496c45a2f66845dc8f))
+
+
+### Bug Fixes
+
+* **lsp:** Excessive memory usage (1 GB) ([d44b78a](https://github.com/Liphium/pgo/commit/d44b78ab175ca0b3c9db9d8975222c412c65c911097833496c45a2f66845dc8f))
+* Uses requiring Allow in same function ([d44b78a](https://github.com/Liphium/pgo/commit/d44b78ab175ca0b3c9db9d8975222c412c65c911097833496c45a2f66845dc8f))
+
 ## [0.3.1](https://github.com/Liphium/pgo/compare/checker/v0.3.0...checker/v0.3.1) (2026-12-24)
 
 
