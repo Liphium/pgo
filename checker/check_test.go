@@ -405,6 +405,52 @@ func ExtraPermsAndLib() {
 	assert.Contains(t, msgs, `unnecessary pgo.AllowLib("time")`)
 }
 
+func TestAllowLibStillEnforcesPermissions(t *testing.T) {
+	src := `package testpkg
+
+import (
+	"os"
+
+	"github.com/Liphium/pgo"
+)
+
+var (
+	PermDownload = pgo.Perm()
+	PermOther    = pgo.Perm()
+)
+
+func Other() {
+	pgo.Uses(PermOther)
+}
+
+func Download() {
+	pgo.Uses(PermDownload)
+	pgo.AllowLib("os")
+	_ = os.Getenv("URL")
+}
+
+func DownloadCallsOther() {
+	pgo.Uses(PermDownload)
+	pgo.AllowLib("os")
+	_ = os.Getenv("URL")
+	Other()
+}
+
+func CallerWithOnlyAllowLib() {
+	pgo.AllowLib("os")
+	Download()
+}
+`
+	violations := errorsOnly(checkSource(t, src))
+	require.Len(t, violations, 2)
+	byFunc := make(map[string]checker.Violation, len(violations))
+	for _, v := range violations {
+		byFunc[v.Func] = v
+	}
+	assert.Contains(t, byFunc["DownloadCallsOther"].Message, "missing permission PermOther")
+	assert.Contains(t, byFunc["CallerWithOnlyAllowLib"].Message, "missing permission PermDownload")
+}
+
 func errorsOnly(violations []checker.Violation) []checker.Violation {
 	var out []checker.Violation
 	for _, v := range violations {

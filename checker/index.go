@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"strings"
 
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
@@ -23,6 +24,7 @@ type FuncInfo struct {
 	AllowLibInsertPos token.Position
 	AllowLibHasArgs   bool
 	Allows            []PermCall
+	Uses              []PermCall
 	AllowLibs         map[string]bool
 	AllowLibPos       map[string]token.Pos
 	UnresolvedAllows  []token.Pos
@@ -59,7 +61,7 @@ func (idx *Index) UpdatePackages(pkgs []*packages.Package) {
 
 	fset := pkgs[0].Fset
 	prog, ssaPkgs := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics)
-	prog.Build()
+	buildTargetSSA(prog, pkgs, ssaPkgs)
 	idx.prog = prog
 
 	extracted := ExtractPerms(ssaPkgs)
@@ -97,6 +99,38 @@ func (idx *Index) UpdatePackages(pkgs []*packages.Package) {
 	}
 }
 
+// buildTargetSSA builds SSA only for the target packages and packages in their Go modules, skipping external dependencies and stdlib.
+func buildTargetSSA(prog *ssa.Program, pkgs []*packages.Package, ssaPkgs []*ssa.Package) {
+	modulePaths := make(map[string]bool)
+	for _, p := range pkgs {
+		if p != nil && p.Module != nil && p.Module.Path != "" {
+			modulePaths[p.Module.Path] = true
+		}
+	}
+
+	built := make(map[*ssa.Package]bool, len(ssaPkgs))
+	for _, ssaPkg := range ssaPkgs {
+		if ssaPkg != nil {
+			ssaPkg.Build()
+			built[ssaPkg] = true
+		}
+	}
+
+	for _, ssaPkg := range prog.AllPackages() {
+		if ssaPkg == nil || ssaPkg.Pkg == nil || built[ssaPkg] {
+			continue
+		}
+		pkgPath := ssaPkg.Pkg.Path()
+		for mod := range modulePaths {
+			if pkgPath == mod || strings.HasPrefix(pkgPath, mod+"/") {
+				ssaPkg.Build()
+				built[ssaPkg] = true
+				break
+			}
+		}
+	}
+}
+
 func (idx *Index) indexFunction(pkgPath string, origPkg *packages.Package, fset *token.FileSet, fn *ssa.Function) {
 	id := funcID(fn)
 	file := ""
@@ -117,7 +151,7 @@ func (idx *Index) indexFunction(pkgPath string, origPkg *packages.Package, fset 
 
 	insertPos := findFuncInsertPos(fset, fn)
 	allowLibInsertPos, allowLibHasArgs := findAllowLibInsertPos(fset, typesInfo, fn)
-	allows, allowLibs, allowLibPos, unresolved := extractFuncDecls(fn)
+	allows, uses, allowLibs, allowLibPos, unresolved := extractFuncDecls(fn)
 	callees := extractDirectCallees(fn)
 	info := &FuncInfo{
 		ID:                id,
@@ -131,6 +165,7 @@ func (idx *Index) indexFunction(pkgPath string, origPkg *packages.Package, fset 
 		AllowLibInsertPos: allowLibInsertPos,
 		AllowLibHasArgs:   allowLibHasArgs,
 		Allows:            allows,
+		Uses:              uses,
 		AllowLibs:         allowLibs,
 		AllowLibPos:       allowLibPos,
 		UnresolvedAllows:  unresolved,

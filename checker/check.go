@@ -165,8 +165,11 @@ func (idx *Index) CheckFunction(fnID string) []Violation {
 		usedAllows: make(map[int]bool),
 		usedLibs:   make(map[string]bool),
 	}
+	initialGrants := make([]PermCall, 0, len(info.Allows)+len(info.Uses))
+	initialGrants = append(initialGrants, info.Allows...)
+	initialGrants = append(initialGrants, info.Uses...)
 	active := map[string]bool{info.ID: true}
-	violations = append(violations, idx.walkFunc(ctx, info.SSA, info.Fset, info.Files, info.Allows, nil, nil, active, []string{info.Name})...)
+	violations = append(violations, idx.walkFunc(ctx, info.SSA, info.Fset, info.Files, initialGrants, nil, nil, active, []string{info.Name})...)
 
 	for i, allow := range info.Allows {
 		if !ctx.usedAllows[i] {
@@ -471,12 +474,17 @@ func makeMissingPermViolation(ctx entryContext, localPos token.Pos, localFset *t
 		}
 	}
 
-	missing := req.PermName
-	suggestion := fmt.Sprintf("pgo.Allow(%s)", req.PermName)
+	permName := req.PermName
+	if req.PermPkgPath != "" && req.PermPkgPath != ctx.info.PkgPath && req.PermPkgName != "" {
+		permName = req.PermPkgName + "." + req.PermName
+	}
+
+	missing := permName
+	suggestion := fmt.Sprintf("pgo.Allow(%s)", permName)
 	if len(paramNames) > 0 {
 		argsStr := strings.Join(paramNames, ", ")
-		missing = fmt.Sprintf("%s(%s)", req.PermName, argsStr)
-		suggestion = fmt.Sprintf("pgo.Allow(%s, %s)", req.PermName, argsStr)
+		missing = fmt.Sprintf("%s(%s)", permName, argsStr)
+		suggestion = fmt.Sprintf("pgo.Allow(%s, %s)", permName, argsStr)
 	}
 
 	msg := fmt.Sprintf("missing permission %s", missing)

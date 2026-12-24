@@ -17,11 +17,13 @@ type PermParam struct {
 
 // PermCall represents a single permission requirement or grant extracted from a pgo.Allow, pgo.Uses, pgo.Enter, or pgo.Exit call.
 type PermCall struct {
-	PermID   string
-	PermName string
-	Params   []PermParam
-	Pos      token.Pos
-	RootIdx  int
+	PermID      string
+	PermName    string
+	PermPkgPath string
+	PermPkgName string
+	Params      []PermParam
+	Pos         token.Pos
+	RootIdx     int
 }
 
 // Format renders a human-readable summary of the permission call (e.g. "PermGet(user2)" or "PermGet").
@@ -81,11 +83,18 @@ func parsePermCalls(call *ssa.Call, kind string) ([]PermCall, bool, bool) {
 
 	calls := make([]PermCall, len(perms))
 	for i, g := range perms {
+		var pkgPath, pkgName string
+		if g.Pkg != nil && g.Pkg.Pkg != nil {
+			pkgPath = g.Pkg.Pkg.Path()
+			pkgName = g.Pkg.Pkg.Name()
+		}
 		calls[i] = PermCall{
-			PermID:   permID(g),
-			PermName: g.Name(),
-			Params:   params,
-			Pos:      call.Pos(),
+			PermID:      permID(g),
+			PermName:    g.Name(),
+			PermPkgPath: pkgPath,
+			PermPkgName: pkgName,
+			Params:      params,
+			Pos:         call.Pos(),
 		}
 	}
 	return calls, true, true
@@ -114,11 +123,11 @@ func parseAllowLib(call *ssa.Call) ([]string, bool, bool) {
 	return libs, true, true
 }
 
-// extractFuncDecls collects all pgo.Allow and pgo.AllowLib declarations in fn.
-func extractFuncDecls(fn *ssa.Function) (allows []PermCall, allowLibs map[string]bool, allowLibPos map[string]token.Pos, unresolved []token.Pos) {
+// extractFuncDecls collects all pgo.Allow, pgo.AllowLib, and top-level pgo.Uses declarations in fn.
+func extractFuncDecls(fn *ssa.Function) (allows []PermCall, uses []PermCall, allowLibs map[string]bool, allowLibPos map[string]token.Pos, unresolved []token.Pos) {
 	allowLibs = make(map[string]bool)
 	allowLibPos = make(map[string]token.Pos)
-	for _, block := range fn.Blocks {
+	for bi, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
 			call, ok := instr.(*ssa.Call)
 			if !ok {
@@ -135,6 +144,15 @@ func extractFuncDecls(fn *ssa.Function) (allows []PermCall, allowLibs map[string
 				}
 				continue
 			}
+			if bi == 0 {
+				if pcs, matched, resolved := parsePermCalls(call, "Uses"); matched && resolved {
+					for _, pc := range pcs {
+						pc.RootIdx = -1
+						uses = append(uses, pc)
+					}
+					continue
+				}
+			}
 			if libs, matched, resolved := parseAllowLib(call); matched {
 				if !resolved {
 					unresolved = append(unresolved, call.Pos())
@@ -150,7 +168,7 @@ func extractFuncDecls(fn *ssa.Function) (allows []PermCall, allowLibs map[string
 			}
 		}
 	}
-	return allows, allowLibs, allowLibPos, unresolved
+	return allows, uses, allowLibs, allowLibPos, unresolved
 }
 
 // extractDirectCallees returns the set of static callee IDs invoked inside fn.

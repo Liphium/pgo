@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +23,6 @@ type Server struct {
 	outMu sync.Mutex
 
 	rootDir    string
-	idx        *checker.Index
 	lastByFile map[string][]checker.Violation
 }
 
@@ -31,7 +31,6 @@ func Run(in io.Reader, out io.Writer) error {
 	s := &Server{
 		in:         bufio.NewReader(in),
 		out:        out,
-		idx:        checker.NewIndex(),
 		lastByFile: make(map[string][]checker.Violation),
 	}
 	return s.serve()
@@ -156,10 +155,11 @@ func (s *Server) checkFile(uri string) {
 	}
 
 	violations := checker.CheckPlacement(pkgs)
-	s.idx.UpdatePackages(pkgs)
+	idx := checker.NewIndex()
+	idx.UpdatePackages(pkgs)
 	for _, pkg := range pkgs {
 		if pkg != nil && len(pkg.Errors) == 0 {
-			violations = append(violations, s.idx.CheckAffected(pkg.PkgPath)...)
+			violations = append(violations, idx.CheckAffected(pkg.PkgPath)...)
 		}
 	}
 
@@ -183,6 +183,10 @@ func (s *Server) checkFile(uri string) {
 		s.lastByFile[file] = fileViolations
 		s.publishDiagnostics(pathToURI(file), fileViolations)
 	}
+
+	pkgs = nil
+	idx = nil
+	debug.FreeOSMemory()
 }
 
 func (s *Server) publishDiagnostics(uri string, violations []checker.Violation) {
