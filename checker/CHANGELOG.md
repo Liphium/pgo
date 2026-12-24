@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/Liphium/pgo/compare/checker/v0.2.0...checker/v0.3.0) (2026-12-24)
+
+
+### Features
+
+* add docs command ([2e01847](https://github.com/Liphium/pgo/commit/2e018476faf554f74c255aace2c15657146f208e2ac83b257f05523ace810054))
+
 ## [0.2.0](https://github.com/Liphium/pgo/compare/checker/v0.1.0...checker/v0.2.0) (2026-12-24)
 
 
