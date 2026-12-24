@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"runtime/debug"
 
@@ -27,7 +26,7 @@ func main() {
 			os.Exit(1)
 		}
 	case "docs":
-		printDocs(os.Stdout)
+		printDocs()
 	case "help", "-h", "--help":
 		printHelp()
 	case "version", "-v", "--version":
@@ -94,15 +93,31 @@ func printHelp() {
 	fmt.Println("  pgo help                  Show this help message")
 }
 
-const docsText = "Installation: go get github.com/Liphium/pgo@latest\n\n" +
-	"- `pgo.Perm(parents ...perm)` — defines a permission (optionally implying parent permissions).\n" +
-	"- `pgo.Allow(params ...any)` — grants permissions at the start of a function (e.g. `pgo.Allow(PermGet, user)` or wildcard `pgo.Allow(PermGet)`).\n" +
-	"- `pgo.AllowLib(libs ...string)` — allows calls to external package(s) at the start of a function (pure stdlib packages like `strings`, `slices`, `fmt`, `encoding/json` are always allowed).\n" +
-	"- `pgo.Uses(params ...any)` — declares required permissions at the start of a function or branch (external package calls still require `pgo.AllowLib`).\n" +
-	"- `pgo.Enter(params ...any)` / `pgo.Exit(params ...any)` — scoped permission block requiring matching `pgo.Exit` on every branch (external package calls still require `pgo.AllowLib`).\n"
+const docsText = `Installation:
+  go get github.com/Liphium/pgo@latest
 
-func printDocs(w io.Writer) {
-	fmt.Fprint(w, docsText)
+Check:
+  pgo check ./... (or different package like with go test ./cmd for example, pgo check expects the same format)
+
+Define permissions (package-level vars):
+  var (
+      PermGet    = pgo.Perm()
+      PermUpdate = pgo.Perm(PermGet) // implies PermGet
+  )
+
+API:
+  - pgo.Perm(parents ...perm)          Defines a permission; optionally implies parent permissions.
+  - pgo.Uses(perm, scopes...)          Requires a permission at the start of a function or branch (scopes are optional values, e.g. userID).
+  - pgo.Enter(perm, scopes...) /       Scoped permission block; every branch must reach a matching pgo.Exit.
+    pgo.Exit(perm, scopes...)
+  - pgo.Allow(perm, scopes...)         Grants a permission at the start of a function (omit scopes for wildcard, e.g. pgo.Allow(PermGet)).
+  - pgo.AllowLib(importPaths...)       Allows calls to external packages at the start of a function using full import paths (e.g. "net/http", "github.com/foo/bar"). Pure stdlib packages (strings, slices, fmt, encoding/json, etc.) are always allowed.
+
+Note: Functions using pgo.Uses or pgo.Enter/pgo.Exit still require pgo.AllowLib for external package calls.
+`
+
+func printDocs() {
+	fmt.Print(docsText)
 }
 
 func buildVersion() string {
