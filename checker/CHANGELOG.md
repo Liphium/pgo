@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.2](https://github.com/Liphium/pgo/compare/checker/v0.4.1...checker/v0.4.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* Regression that caused parents to not have to specify child perms ([5e53677](https://github.com/Liphium/pgo/commit/5e5367740a13c073c67b6a078f926aa59a7cb23fdfebf137c72af19ad3d94cba))
+* Uses and Allow issues ([8601ca3](https://github.com/Liphium/pgo/commit/8601ca3c4a88e019608fdb33e026081f228cc36baa32eebaf02ee6de086b7b21))
+
 ## [0.4.1](https://github.com/Liphium/pgo/compare/checker/v0.4.0...checker/v0.4.1) (2026-12-26)
 
 
