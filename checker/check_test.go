@@ -524,15 +524,21 @@ func CallerWithOnlyAllowLib() {
 	pgo.AllowLib("os")
 	Download()
 }
+
+func CallerMissingChildAllowLib() {
+	pgo.Allow(PermDownload)
+	Download()
+}
 `
 	violations := errorsOnly(checkSource(t, src))
-	require.Len(t, violations, 2)
+	require.Len(t, violations, 3)
 	byFunc := make(map[string]checker.Violation, len(violations))
 	for _, v := range violations {
 		byFunc[v.Func] = v
 	}
 	assert.Contains(t, byFunc["DownloadCallsOther"].Message, "missing permission PermOther")
 	assert.Contains(t, byFunc["CallerWithOnlyAllowLib"].Message, "missing permission PermDownload")
+	assert.Contains(t, byFunc["CallerMissingChildAllowLib"].Message, `package "os" is not allowed`)
 }
 
 func errorsOnly(violations []checker.Violation) []checker.Violation {

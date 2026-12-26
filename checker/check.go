@@ -388,13 +388,8 @@ func (idx *Index) walkFunc(
 					childCtx.callArgs = callArgs
 				}
 
-				if calleeInfo != nil && isEntrypoint(calleeInfo) {
+				if calleeInfo != nil && len(calleeInfo.Allows) > 0 {
 					for _, req := range calleeInfo.Allows {
-						if !idx.isAllowed(remappedGrants, req, calleeConsts, ctx.usedAllows) {
-							violations = append(violations, makeMissingPermViolation(childCtx, call.Pos(), fset, files, callStack, req, targetSSA.Params))
-						}
-					}
-					for _, req := range calleeInfo.Uses {
 						if !idx.isAllowed(remappedGrants, req, calleeConsts, ctx.usedAllows) {
 							violations = append(violations, makeMissingPermViolation(childCtx, call.Pos(), fset, files, callStack, req, targetSSA.Params))
 						}
