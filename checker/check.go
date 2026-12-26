@@ -89,11 +89,11 @@ type entryContext struct {
 	usedLibs   map[string]bool
 }
 
-// CheckAll verifies every function in the index that declares at least one pgo.Allow or pgo.AllowLib.
+// CheckAll verifies every target function in the index that declares at least one pgo.Allow or pgo.AllowLib.
 func (idx *Index) CheckAll() []Violation {
 	var violations []Violation
 	for id, info := range idx.funcs {
-		if !isEntrypoint(info) {
+		if !info.IsTarget || !isEntrypoint(info) {
 			continue
 		}
 		violations = append(violations, idx.CheckFunction(id)...)
@@ -114,7 +114,7 @@ func (idx *Index) CheckAffected(pkgPath string) []Violation {
 		curr := queue[0]
 		queue = queue[1:]
 
-		if info, ok := idx.funcs[curr]; ok && isEntrypoint(info) {
+		if info, ok := idx.funcs[curr]; ok && info.IsTarget && isEntrypoint(info) {
 			violations = append(violations, idx.CheckFunction(curr)...)
 		}
 
@@ -340,8 +340,9 @@ func (idx *Index) walkFunc(
 				if callee.Pkg != nil && callee.Pkg.Pkg != nil {
 					calleePkgPath := callee.Pkg.Pkg.Path()
 					external := isExternalPackage(calleePkgPath, ctx.info.ModulePath, ctx.info.PkgPath)
+					callerExternal := currentPkgPath != "" && isExternalPackage(currentPkgPath, ctx.info.ModulePath, ctx.info.PkgPath)
 					crossPkg := calleePkgPath != ctx.info.PkgPath && calleePkgPath != currentPkgPath && calleePkgPath != pgoPkgPath
-					if (external || crossPkg) && !isPureStdlib(calleePkgPath) {
+					if !callerExternal && (external || crossPkg) && !isPureStdlib(calleePkgPath) {
 						if ctx.allowLibs[calleePkgPath] {
 							ctx.usedLibs[calleePkgPath] = true
 						} else {
@@ -359,7 +360,7 @@ func (idx *Index) walkFunc(
 							violations = append(violations, v)
 						}
 					}
-					if external {
+					if external && !idx.pgoPkgs[calleePkgPath] {
 						continue
 					}
 				}
@@ -387,8 +388,13 @@ func (idx *Index) walkFunc(
 					childCtx.callArgs = callArgs
 				}
 
-				if calleeInfo != nil && len(calleeInfo.Allows) > 0 {
+				if calleeInfo != nil && isEntrypoint(calleeInfo) {
 					for _, req := range calleeInfo.Allows {
+						if !idx.isAllowed(remappedGrants, req, calleeConsts, ctx.usedAllows) {
+							violations = append(violations, makeMissingPermViolation(childCtx, call.Pos(), fset, files, callStack, req, targetSSA.Params))
+						}
+					}
+					for _, req := range calleeInfo.Uses {
 						if !idx.isAllowed(remappedGrants, req, calleeConsts, ctx.usedAllows) {
 							violations = append(violations, makeMissingPermViolation(childCtx, call.Pos(), fset, files, callStack, req, targetSSA.Params))
 						}

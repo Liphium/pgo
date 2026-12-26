@@ -13,13 +13,13 @@ import (
 
 // FuncInfo stores the indexed permission metadata for a single function, method, or closure.
 type FuncInfo struct {
-	ID               string
-	Name             string
-	PkgPath          string
-	ModulePath       string
-	File             string
-	Fset             *token.FileSet
-	Files            []*ast.File
+	ID                string
+	Name              string
+	PkgPath           string
+	ModulePath        string
+	File              string
+	Fset              *token.FileSet
+	Files             []*ast.File
 	InsertPos         token.Position
 	AllowLibInsertPos token.Position
 	AllowLibHasArgs   bool
@@ -28,18 +28,20 @@ type FuncInfo struct {
 	AllowLibs         map[string]bool
 	AllowLibPos       map[string]token.Pos
 	UnresolvedAllows  []token.Pos
-	Calls            []string
-	SSA              *ssa.Function
+	Calls             []string
+	SSA               *ssa.Function
+	IsTarget          bool
 }
 
 // Index holds the in-memory permission graph and per-function metadata so packages can be incrementally updated and re-checked.
 type Index struct {
-	prog         *ssa.Program
-	perms        *PermGraph
-	funcs        map[string]*FuncInfo
-	byPkg        map[string][]string
-	callers      map[string]map[string]struct{}
+	prog          *ssa.Program
+	perms         *PermGraph
+	funcs         map[string]*FuncInfo
+	byPkg         map[string][]string
+	callers       map[string]map[string]struct{}
 	concreteTypes map[string][]types.Type
+	pgoPkgs       map[string]bool
 }
 
 // NewIndex creates an empty Index.
@@ -50,6 +52,7 @@ func NewIndex() *Index {
 		byPkg:         make(map[string][]string),
 		callers:       make(map[string]map[string]struct{}),
 		concreteTypes: make(map[string][]types.Type),
+		pgoPkgs:       make(map[string]bool),
 	}
 }
 
@@ -61,46 +64,54 @@ func (idx *Index) UpdatePackages(pkgs []*packages.Package) {
 
 	fset := pkgs[0].Fset
 	prog, ssaPkgs := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics)
-	buildTargetSSA(prog, pkgs, ssaPkgs)
+	builtPkgs := buildTargetSSA(prog, pkgs, ssaPkgs)
 	idx.prog = prog
 
-	extracted := ExtractPerms(ssaPkgs)
+	extracted := ExtractPerms(builtPkgs)
 	for perm, parents := range extracted.parents {
 		idx.perms.parents[perm] = parents
 	}
 
 	pkgByPath := make(map[string]*packages.Package, len(pkgs))
-	for _, p := range pkgs {
+	packages.Visit(pkgs, nil, func(p *packages.Package) {
 		if p != nil {
 			pkgByPath[p.PkgPath] = p
 		}
+	})
+
+	targetSet := make(map[*ssa.Package]bool, len(ssaPkgs))
+	for _, ssaPkg := range ssaPkgs {
+		if ssaPkg != nil {
+			targetSet[ssaPkg] = true
+		}
 	}
 
-	targetPkgs := make(map[*ssa.Package]*packages.Package, len(ssaPkgs))
-	for _, ssaPkg := range ssaPkgs {
+	indexedPkgs := make(map[*ssa.Package]*packages.Package, len(builtPkgs))
+	for _, ssaPkg := range builtPkgs {
 		if ssaPkg == nil || ssaPkg.Pkg == nil {
 			continue
 		}
 		pkgPath := ssaPkg.Pkg.Path()
-		targetPkgs[ssaPkg] = pkgByPath[pkgPath]
+		indexedPkgs[ssaPkg] = pkgByPath[pkgPath]
 		idx.removePackage(pkgPath)
 		idx.indexConcreteTypes(pkgPath, ssaPkg)
+		idx.pgoPkgs[pkgPath] = true
 	}
 
 	for fn := range ssautil.AllFunctions(prog) {
 		if fn.Pkg == nil {
 			continue
 		}
-		origPkg, ok := targetPkgs[fn.Pkg]
+		origPkg, ok := indexedPkgs[fn.Pkg]
 		if !ok {
 			continue
 		}
-		idx.indexFunction(fn.Pkg.Pkg.Path(), origPkg, fset, fn)
+		idx.indexFunction(fn.Pkg.Pkg.Path(), origPkg, fset, fn, targetSet[fn.Pkg])
 	}
 }
 
-// buildTargetSSA builds SSA only for the target packages and packages in their Go modules, skipping external dependencies and stdlib.
-func buildTargetSSA(prog *ssa.Program, pkgs []*packages.Package, ssaPkgs []*ssa.Package) {
+// buildTargetSSA builds SSA for the target packages, packages in their Go modules, and any imported packages that use pgo, skipping other external dependencies and stdlib.
+func buildTargetSSA(prog *ssa.Program, pkgs []*packages.Package, ssaPkgs []*ssa.Package) []*ssa.Package {
 	modulePaths := make(map[string]bool)
 	for _, p := range pkgs {
 		if p != nil && p.Module != nil && p.Module.Path != "" {
@@ -108,30 +119,59 @@ func buildTargetSSA(prog *ssa.Program, pkgs []*packages.Package, ssaPkgs []*ssa.
 		}
 	}
 
+	var builtList []*ssa.Package
 	built := make(map[*ssa.Package]bool, len(ssaPkgs))
 	for _, ssaPkg := range ssaPkgs {
 		if ssaPkg != nil {
 			ssaPkg.Build()
 			built[ssaPkg] = true
+			builtList = append(builtList, ssaPkg)
 		}
 	}
 
+	pgoMemo := make(map[*types.Package]bool)
 	for _, ssaPkg := range prog.AllPackages() {
 		if ssaPkg == nil || ssaPkg.Pkg == nil || built[ssaPkg] {
 			continue
 		}
 		pkgPath := ssaPkg.Pkg.Path()
-		for mod := range modulePaths {
-			if pkgPath == mod || strings.HasPrefix(pkgPath, mod+"/") {
-				ssaPkg.Build()
-				built[ssaPkg] = true
-				break
+		shouldBuild := importsPgo(ssaPkg.Pkg, pgoMemo)
+		if !shouldBuild {
+			for mod := range modulePaths {
+				if pkgPath == mod || strings.HasPrefix(pkgPath, mod+"/") {
+					shouldBuild = true
+					break
+				}
 			}
 		}
+		if shouldBuild {
+			ssaPkg.Build()
+			built[ssaPkg] = true
+			builtList = append(builtList, ssaPkg)
+		}
 	}
+
+	return builtList
 }
 
-func (idx *Index) indexFunction(pkgPath string, origPkg *packages.Package, fset *token.FileSet, fn *ssa.Function) {
+func importsPgo(pkg *types.Package, memo map[*types.Package]bool) bool {
+	if pkg == nil {
+		return false
+	}
+	if res, ok := memo[pkg]; ok {
+		return res
+	}
+	memo[pkg] = false
+	for _, imp := range pkg.Imports() {
+		if imp.Path() == pgoPkgPath || importsPgo(imp, memo) {
+			memo[pkg] = true
+			return true
+		}
+	}
+	return false
+}
+
+func (idx *Index) indexFunction(pkgPath string, origPkg *packages.Package, fset *token.FileSet, fn *ssa.Function, isTarget bool) {
 	id := funcID(fn)
 	file := ""
 	if fset != nil && fn.Pos().IsValid() {
@@ -171,6 +211,7 @@ func (idx *Index) indexFunction(pkgPath string, origPkg *packages.Package, fset 
 		UnresolvedAllows:  unresolved,
 		Calls:             callees,
 		SSA:               fn,
+		IsTarget:          isTarget,
 	}
 
 	idx.funcs[id] = info

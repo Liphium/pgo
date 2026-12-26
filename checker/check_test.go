@@ -338,6 +338,90 @@ func InterfaceParam(s Store, id string) {
 	assert.Contains(t, violations[0].Message, "missing permission PermDelete")
 }
 
+func TestCrossModuleInterfaceSupport(t *testing.T) {
+	repoRoot, err := filepath.Abs("..")
+	require.NoError(t, err)
+
+	base := t.TempDir()
+	sharedDir := filepath.Join(base, "shared")
+	helperDir := filepath.Join(base, "helper")
+	require.NoError(t, os.MkdirAll(sharedDir, 0o755))
+	require.NoError(t, os.MkdirAll(helperDir, 0o755))
+
+	sharedMod := "module example.com/shared\n\ngo 1.27.4\n\nrequire github.com/Liphium/pgo v0.0.0\n\nreplace github.com/Liphium/pgo => " + repoRoot + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "go.mod"), []byte(sharedMod), 0o644))
+
+	sharedSrc := `package shared
+
+import (
+	"os"
+
+	"github.com/Liphium/pgo"
+)
+
+var PermStorageRead = pgo.Perm()
+
+type Storage interface {
+	Get(key string) string
+}
+
+type BadgerStorage struct{}
+
+func (b *BadgerStorage) Get(key string) string {
+	pgo.AllowLib("os")
+	pgo.Uses(PermStorageRead)
+	return os.Getenv(key)
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "storage.go"), []byte(sharedSrc), 0o644))
+
+	helperMod := "module example.com/helper\n\ngo 1.27.4\n\nrequire (\n\tgithub.com/Liphium/pgo v0.0.0\n\texample.com/shared v0.0.0\n)\n\nreplace (\n\tgithub.com/Liphium/pgo => " + repoRoot + "\n\texample.com/shared => ../shared\n)\n"
+	require.NoError(t, os.WriteFile(filepath.Join(helperDir, "go.mod"), []byte(helperMod), 0o644))
+
+	helperSrc := `package helper
+
+import (
+	"example.com/shared"
+	"github.com/Liphium/pgo"
+)
+
+type Syncer struct {
+	storage shared.Storage
+}
+
+func (s *Syncer) MissingPerm(key string) string {
+	pgo.AllowLib("example.com/shared")
+	return s.storage.Get(key)
+}
+
+func (s *Syncer) WithPerm(key string) string {
+	pgo.AllowLib("example.com/shared")
+	pgo.Allow(shared.PermStorageRead)
+	return s.storage.Get(key)
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(helperDir, "syncer.go"), []byte(helperSrc), 0o644))
+
+	pkgs, err := packages.Load(&packages.Config{
+		Mode: packages.LoadAllSyntax | packages.NeedModule,
+		Dir:  helperDir,
+		Env:  append(os.Environ(), "GOWORK=off"),
+	}, "./...")
+	require.NoError(t, err)
+	for _, p := range pkgs {
+		require.Empty(t, p.Errors)
+	}
+
+	idx := checker.NewIndex()
+	idx.UpdatePackages(pkgs)
+	violations := errorsOnly(idx.CheckAll())
+
+	require.Len(t, violations, 1)
+	assert.Equal(t, "MissingPerm", violations[0].Func)
+	assert.Contains(t, violations[0].Message, "missing permission shared.PermStorageRead")
+	assert.Equal(t, "pgo.Allow(shared.PermStorageRead)", violations[0].Suggestion)
+}
+
 func TestPlacementRules(t *testing.T) {
 	src := `package testpkg
 
