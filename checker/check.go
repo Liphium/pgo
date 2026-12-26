@@ -389,7 +389,11 @@ func (idx *Index) walkFunc(
 				}
 
 				if calleeInfo != nil && len(calleeInfo.Allows) > 0 {
-					for _, req := range calleeInfo.Allows {
+					reqs := calleeInfo.Allows
+					if len(calleeInfo.Uses) > 0 {
+						reqs = calleeInfo.Uses
+					}
+					for _, req := range reqs {
 						if !idx.isAllowed(remappedGrants, req, calleeConsts, ctx.usedAllows) {
 							violations = append(violations, makeMissingPermViolation(childCtx, call.Pos(), fset, files, callStack, req, targetSSA.Params))
 						}

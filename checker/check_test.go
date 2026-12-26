@@ -541,6 +541,56 @@ func CallerMissingChildAllowLib() {
 	assert.Contains(t, byFunc["CallerMissingChildAllowLib"].Message, `package "os" is not allowed`)
 }
 
+func TestAllowAndUsesOnSameFunction(t *testing.T) {
+	src := `package testpkg
+
+import "github.com/Liphium/pgo"
+
+var (
+	PermAuthRead      = pgo.Perm()
+	PermAuthChallenge = pgo.Perm()
+)
+
+func readUser() {
+	pgo.Uses(PermAuthRead)
+}
+
+func newChallenge() {
+	pgo.Allow(PermAuthRead)
+	pgo.Uses(PermAuthChallenge)
+	readUser()
+}
+
+func CallerWithChallengePerm() {
+	pgo.Allow(PermAuthChallenge)
+	newChallenge()
+}
+
+func CallerWithInternalReadPerm() {
+	pgo.Allow(PermAuthRead)
+	newChallenge()
+}
+`
+	violations := checkSource(t, src)
+	var errs []checker.Violation
+	var warns []checker.Violation
+	for _, v := range violations {
+		if v.Warning {
+			warns = append(warns, v)
+		} else {
+			errs = append(errs, v)
+		}
+	}
+
+	require.Len(t, errs, 1)
+	assert.Equal(t, "CallerWithInternalReadPerm", errs[0].Func)
+	assert.Contains(t, errs[0].Message, "missing permission PermAuthChallenge")
+
+	require.Len(t, warns, 1)
+	assert.Equal(t, "CallerWithInternalReadPerm", warns[0].Func)
+	assert.Contains(t, warns[0].Message, "unnecessary permission PermAuthRead")
+}
+
 func errorsOnly(violations []checker.Violation) []checker.Violation {
 	var out []checker.Violation
 	for _, v := range violations {
