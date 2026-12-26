@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/Liphium/pgo/compare/checker/v0.4.0...checker/v0.4.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* Interface support for things in other packages ([8e4a36e](https://github.com/Liphium/pgo/commit/8e4a36e47e21c8a07319897870ddc8dedb9e2ad2d6ca6ea0da642f09951aaf2d))
+
 ## [0.4.0](https://github.com/Liphium/pgo/compare/checker/v0.3.1...checker/v0.4.0) (2026-12-24)
 
 
